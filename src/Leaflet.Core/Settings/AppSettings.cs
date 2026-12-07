@@ -59,6 +59,24 @@ public sealed class AppSettings
 
     public List<Bookmark> Bookmarks { get; set; } = [];
 
+    /// <summary>Words searched for (Ctrl+F), most recent first.</summary>
+    public List<string> SearchHistory { get; set; } = [];
+
+    public const int MaxSearchHistory = 20;
+
+    /// <summary>
+    /// Puts <paramref name="query"/> at the top of the search history. The same words (but for case and
+    /// surrounding spaces) are kept once; blank words are not kept.
+    /// </summary>
+    public void RememberSearch(string query)
+    {
+        query = query.Trim();
+        if (query.Length == 0) return;
+        SearchHistory.RemoveAll(q => string.Equals(q.Trim(), query, StringComparison.OrdinalIgnoreCase));
+        SearchHistory.Insert(0, query);
+        if (SearchHistory.Count > MaxSearchHistory) SearchHistory.RemoveRange(MaxSearchHistory, SearchHistory.Count - MaxSearchHistory);
+    }
+
     /// <summary>The installed copy checks the GitHub releases at start, at most once per Updater.Interval.</summary>
     public bool CheckForUpdates { get; set; } = true;
 
@@ -94,6 +112,23 @@ public sealed class AppSettings
     {
         Bookmarks.RemoveAll(b => SameLocation(b.Location, location) && b.PageName == pageName);
         Bookmarks.Add(new Bookmark(location, pageIndex, pageName, now));
+    }
+
+    /// <summary>
+    /// A book or folder moved or was renamed from <paramref name="from"/> to <paramref name="to"/>: where the
+    /// books under it were left, their bookmarks and the last place shown follow it.
+    /// </summary>
+    public void Relocate(string from, string to)
+    {
+        for (var i = 0; i < Positions.Count; i++)
+        {
+            if (Files.FileRules.Relocate(Positions[i].Location, from, to) is { } moved) Positions[i] = Positions[i] with { Location = moved };
+        }
+        for (var i = 0; i < Bookmarks.Count; i++)
+        {
+            if (Files.FileRules.Relocate(Bookmarks[i].Location, from, to) is { } moved) Bookmarks[i] = Bookmarks[i] with { Location = moved };
+        }
+        if (LastLocation is not null && Files.FileRules.Relocate(LastLocation, from, to) is { } last) LastLocation = last;
     }
 
     public static AppSettings Load(string path)

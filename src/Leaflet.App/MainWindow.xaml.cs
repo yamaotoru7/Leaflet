@@ -13,6 +13,7 @@ using Leaflet.Core.Updates;
 using System.Net.Http;
 using System.Runtime.InteropServices;
 using Leaflet.Core.Books;
+using Leaflet.Core.Search;
 using Leaflet.Core.Settings;
 using Leaflet.Core.Thumbnails;
 using Leaflet.Core.Viewing;
@@ -69,8 +70,41 @@ public partial class MainWindow : Window
     /// <summary>Counts the folders shown in the thumbnail list, so that a slow listing of an old one is dropped.</summary>
     private int _thumbnailVersion;
 
-    /// <summary>How to show a folder that is being selected in the tree on behalf of the thumbnail list.</summary>
-    private sealed record ThumbnailRequest(string Folder, string? Select, bool Force, bool Focus);
+    /// <summary>
+    /// How to show a folder that is being selected in the tree on behalf of the thumbnail list.
+    /// With <paramref name="Search"/>, the folder shows that search instead of its own contents.
+    /// </summary>
+    private sealed record ThumbnailRequest(string Folder, string? Select, bool Force, bool Focus, SearchState? Search = null);
+
+    /// <summary>A search (Ctrl+F) of the names under <paramref name="Root"/>.</summary>
+    private sealed record SearchState(string Root, string Query);
+
+    /// <summary>
+    /// The search shown in the thumbnail list, or kept while a book found by it is read, so that going back
+    /// to the shelf comes back to it. Null when there is none.
+    /// </summary>
+    private SearchState? _search;
+
+    /// <summary>The folder indexes the search reads (docs/03-search.md).</summary>
+    private readonly FolderSearchCache _folderSearch;
+
+    /// <summary>The walk of the folders being read for the search, and the folder it reads.</summary>
+    private Task<FolderIndex?>? _walkTask;
+    private string? _walkRoot;
+    private CancellationTokenSource? _walkCancel;
+
+    /// <summary>Waits for the typing to pause before searching.</summary>
+    private DispatcherTimer? _searchTimer;
+    private bool _settingSearchText;
+
+    /// <summary>Set while a book found by the search is being opened, so that the search is kept.</summary>
+    private bool _openingFromSearch;
+
+    /// <summary>At most this many results are shown.</summary>
+    private const int SearchLimit = 1000;
+
+    /// <summary>The search results are on screen (not only kept for coming back from a book).</summary>
+    private bool IsSearchShown => _search is not null && _thumbnailFolder is not null;
 
     private ThumbnailRequest? _thumbnailRequest;
 
@@ -80,9 +114,12 @@ public partial class MainWindow : Window
     {
         InitializeComponent();
         // The disk cache of the thumbnails sits next to the settings (a development build keeps its own).
-        var thumbnailStore = new ThumbnailStore(Path.Combine(Path.GetDirectoryName(Path.GetFullPath(SettingsPath))!, "Thumbnails"));
+        var settingsFolder = Path.GetDirectoryName(Path.GetFullPath(SettingsPath))!;
+        var thumbnailStore = new ThumbnailStore(Path.Combine(settingsFolder, "Thumbnails"));
         _thumbnails = new ThumbnailLoader(Dispatcher, thumbnailStore);
         _ = Task.Run(thumbnailStore.Prune);
+        // The folder indexes of the search sit there too. One read in the last 10 minutes is not read again.
+        _folderSearch = new FolderSearchCache(new FolderIndexStore(Path.Combine(settingsFolder, "SearchIndex")), TimeSpan.FromMinutes(10));
         try
         {
             _settings = AppSettings.Load(SettingsPath);
@@ -98,7 +135,7 @@ public partial class MainWindow : Window
         Loaded += OnLoaded;
         PreviewKeyDown += OnPreviewKeyDown;
         PreviewMouseMove += OnPreviewMouseMove;
-        PreviewMouseDown += (_, _) => ShowMenuForAWhile();
+        PreviewMouseDown += OnPreviewMouseDown;
         Drop += OnDrop;
         Viewer.Rendered += (_, _) => UpdateTitle();
         Closed += (_, _) => _cache?.Dispose();
@@ -325,6 +362,7 @@ public partial class MainWindow : Window
                 var hasImages = request is not { Force: true } && await Task.Run(() => HasImages(node.Path));
                 if (!ReferenceEquals(FolderTree.SelectedItem, node)) return;  // another node was picked meanwhile
                 if (hasImages) await OpenAsync(node.Path, revealInTree: false);
+                else if (request?.Search is { } search) await ShowSearchAsync(search, request.Select, request.Focus);
                 else await ShowThumbnailsAsync(node.Path, request?.Select, request?.Focus ?? false);
                 break;
         }
@@ -396,6 +434,16 @@ public partial class MainWindow : Window
     /// <param name="focus">Give the list the focus (when moving inside it); otherwise the focus stays, e.g. in the tree.</param>
     private async Task ShowThumbnailsAsync(string folder, string? select, bool focus)
     {
+        EndSearch();
+        await ListFolderAsync(folder, select, focus);
+    }
+
+    /// <summary>
+    /// Closes the book and turns the image area into the thumbnail list of <paramref name="folder"/>.
+    /// Returns the number that tells whether the list still shows this, and whether to focus it.
+    /// </summary>
+    private (int Version, bool Focus) BeginThumbnails(string folder, bool focus)
+    {
         CloseBook(folder);
         var version = ++_thumbnailVersion;
         _thumbnailFolder = folder;
@@ -405,7 +453,15 @@ public partial class MainWindow : Window
         var hadFocus = Viewer.IsKeyboardFocusWithin;
         Viewer.Visibility = Visibility.Collapsed;
         Thumbs.Visibility = Visibility.Visible;
-        if (hadFocus) focus = true;  // the focus was on the image, which is gone
+        SearchBar.Visibility = _search is null ? Visibility.Collapsed : Visibility.Visible;
+        return (version, focus || hadFocus);  // the focus was on the image, which is gone
+    }
+
+    /// <summary>The subfolders and archives of <paramref name="folder"/> as thumbnails.</summary>
+    private async Task ListFolderAsync(string folder, string? select, bool focus)
+    {
+        (var version, focus) = BeginThumbnails(folder, focus);
+        WatchShownFolder(folder);
         StatusText.Text = "読み込んでいます: " + folder;
 
         List<FileSystemInfo> children;
@@ -424,19 +480,34 @@ public partial class MainWindow : Window
         }
         if (version != _thumbnailVersion) return;
 
-        // Where each book was left and which have bookmarks, for the bar and the star on the thumbnails.
+        var (lastPage, marked) = ReadingMarks();
+        var items = children.Select(c => new ThumbnailItem(c, lastPage(c.FullName), marked(c.FullName))).ToList();
+        FillThumbnails(items, select, focus, version, "フォルダーも書庫もありません");
+        PageStatus.Text = $"{items.Count} 個";
+    }
+
+    /// <summary>
+    /// Where each book was left and whether it has bookmarks, by path, for the bar and the star on the thumbnails.
+    /// </summary>
+    private (Func<string, int?> LastPage, Func<string, bool> Marked) ReadingMarks()
+    {
         var lastPages = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
         foreach (var position in _settings.Positions) lastPages.TryAdd(position.Location.TrimEnd('\\'), position.PageIndex);
         var marked = _settings.Bookmarks.Select(b => b.Location.TrimEnd('\\')).ToHashSet(StringComparer.OrdinalIgnoreCase);
-        var items = children
-            .Select(c => new ThumbnailItem(c, lastPages.TryGetValue(c.FullName, out var page) ? page : null, marked.Contains(c.FullName)))
-            .ToList();
+        return (path => lastPages.TryGetValue(path, out var page) ? page : null, marked.Contains);
+    }
+
+    /// <summary>Puts <paramref name="items"/> in the thumbnail list and the file list, and selects one.</summary>
+    /// <param name="select">The item to select, or null for the first.</param>
+    /// <param name="none">The status when there are no items.</param>
+    private void FillThumbnails(List<ThumbnailItem> items, string? select, bool focus, int version, string none)
+    {
         Thumbs.ItemsSource = items;
-        // The file list shows the same items, and the two keep the same one selected.
+        // The file list shows the same items, and the two keep the same ones selected.
         FileList.ItemsSource = items;
+        MarkCut();
         SizeStatus.Text = "";
-        PageStatus.Text = $"{items.Count} 個";
-        StatusText.Text = items.Count == 0 ? "フォルダーも書庫もありません" : "";
+        StatusText.Text = items.Count == 0 ? none : "";
         var selected = (select is null ? null : items.FirstOrDefault(i => AppSettings.SameLocation(i.Path, select))) ?? items.FirstOrDefault();
         Thumbs.SelectedItem = selected;
         Thumbs.UpdateLayout();
@@ -461,6 +532,8 @@ public partial class MainWindow : Window
         _thumbnailFolder = null;
         _thumbnailVersion++;
         _thumbnails.Clear();
+        SearchBar.Visibility = Visibility.Collapsed;  // the search is kept to come back to (see _search)
+        WatchShownFolder(null);
         Thumbs.Visibility = Visibility.Collapsed;
         Thumbs.ItemsSource = null;
         Viewer.Visibility = Visibility.Visible;
@@ -471,21 +544,22 @@ public partial class MainWindow : Window
     /// Moves the tree to <paramref name="folder"/>, which then shows it. With <paramref name="force"/>,
     /// a folder that holds images is shown as thumbnails too instead of being opened as a book.
     /// </summary>
-    private async Task BrowseFolderAsync(string folder, string? select, bool force, bool focus)
+    /// <param name="search">Show this search of the folder instead of its contents.</param>
+    private async Task BrowseFolderAsync(string folder, string? select, bool force, bool focus, SearchState? search = null)
     {
         if (FolderTree.SelectedItem is TreeNode current && AppSettings.SameLocation(current.Path, folder))
         {
             // Already selected: the tree would not report a change.
-            await ShowThumbnailsAsync(folder, select, focus);
+            await (search is null ? ShowThumbnailsAsync(folder, select, focus) : ShowSearchAsync(search, select, focus));
             return;
         }
-        _thumbnailRequest = new ThumbnailRequest(folder, select, force, focus);
+        _thumbnailRequest = new ThumbnailRequest(folder, select, force, focus, search);
         var node = await _tree.RevealAsync(folder);
         if (node is null || !AppSettings.SameLocation(node.Path, folder))
         {
             // Not in the tree (under a hidden system folder, say): show it all the same.
             _thumbnailRequest = null;
-            await ShowThumbnailsAsync(folder, select, focus);
+            await (search is null ? ShowThumbnailsAsync(folder, select, focus) : ShowSearchAsync(search, select, focus));
             return;
         }
         node.IsSelected = true;
@@ -493,15 +567,335 @@ public partial class MainWindow : Window
 
     private async Task OpenThumbnailAsync(ThumbnailItem item)
     {
+        // A book found by the search opens with the search kept, so that going back comes back to it.
+        // A folder that is not a book is browsed as usual, which ends the search.
+        if (IsSearchShown) _settings.RememberSearch(_search!.Query);  // the words found something worth opening
+        if (IsSearchShown && (item.IsArchive || await Task.Run(() => HasImages(item.Path))))
+        {
+            _openingFromSearch = true;
+            try
+            {
+                await OpenAsync(item.Path);
+            }
+            finally
+            {
+                _openingFromSearch = false;
+            }
+            return;
+        }
         if (item.IsArchive) await OpenAsync(item.Path);
         else await BrowseFolderAsync(item.Path, select: null, force: false, focus: true);
     }
 
-    /// <summary>Goes up to the folder above the one shown, with the one left selected.</summary>
+    /// <summary>Goes up to the folder above the one shown, with the one left selected. A search goes back to its folder.</summary>
     private async Task ThumbnailsUpAsync()
     {
+        if (IsSearchShown)
+        {
+            await CloseSearchAsync();
+            return;
+        }
         if (_thumbnailFolder is not { } folder || Path.GetDirectoryName(folder.TrimEnd('\\')) is not { } parent) return;
         await BrowseFolderAsync(parent, select: folder, force: true, focus: true);
+    }
+
+    // ---- Search -----------------------------------------------------------------------------
+    //
+    // Ctrl+F searches the names of the folders and archives under a folder (docs/03-search.md). The results
+    // are shown as thumbnails, like a folder. The folders are read once into an index (FolderSearchCache),
+    // kept in memory and on disk, and read again in the background when the index is old.
+
+    /// <summary>Ctrl+F: opens the search bar for the folder shown or selected, or goes back to the search box.</summary>
+    private async Task StartSearchAsync()
+    {
+        if (IsSearchShown)
+        {
+            FocusSearchBox();
+            return;
+        }
+        if (SearchRoot() is not { } root) return;
+        var select = _thumbnailFolder is { } shown && AppSettings.SameLocation(shown, root) ? (Thumbs.SelectedItem as ThumbnailItem)?.Path : null;
+        var search = new SearchState(root, "");
+        await BrowseFolderAsync(root, select, force: true, focus: false, search);
+        if (_search != search) return;  // something else was shown meanwhile
+        FocusSearchBox();
+        // Read the folders now, so the first search is quick.
+        _ = IndexForAsync(root);
+    }
+
+    /// <summary>
+    /// Where Ctrl+F searches: the folder selected in the tree when the tree has the focus, otherwise the folder
+    /// of the thumbnail list, otherwise the tree's selection or the open book. For a book, the folder it is in.
+    /// </summary>
+    private string? SearchRoot()
+    {
+        if (FolderTree.IsKeyboardFocusWithin && FolderTree.SelectedItem is TreeNode focused) return FolderOf(focused);
+        if (_thumbnailFolder is { } shown) return shown;
+        if (FolderTree.SelectedItem is TreeNode selected) return FolderOf(selected);
+        return _cache is null ? null : FolderOfBook(_cache.Book.Location);
+
+        static string? FolderOf(TreeNode node) => node.Kind switch
+        {
+            NodeKind.Folder or NodeKind.Drive when node.Path.Length > 0 => node.Path,
+            NodeKind.Archive or NodeKind.ArchiveFolder => FolderOfBook(node.Path),
+            _ => null,
+        };
+
+        static string? FolderOfBook(string location) =>
+            Path.GetDirectoryName((BookOpener.SplitArchivePath(location)?.Archive ?? location).TrimEnd('\\'));
+    }
+
+    private void FocusSearchBox()
+    {
+        SearchBox.Focus();
+        SearchBox.SelectAll();
+    }
+
+    /// <summary>
+    /// Shows a search: the bar with its words, and the matching folders and archives under its folder.
+    /// With no words, the folder's own contents.
+    /// </summary>
+    private async Task ShowSearchAsync(SearchState search, string? select, bool focus)
+    {
+        _search = search;
+        if (SearchBox.Text != search.Query)
+        {
+            _settingSearchText = true;
+            SearchBox.Text = search.Query;
+            SearchBox.CaretIndex = search.Query.Length;
+            _settingSearchText = false;
+        }
+        SearchScope.Text = search.Root;
+        SearchScope.ToolTip = search.Root + " の下を検索します";
+        var query = new NameQuery(search.Query);
+        if (query.IsEmpty)
+        {
+            await ListFolderAsync(search.Root, select, focus);
+            return;
+        }
+
+        (var version, focus) = BeginThumbnails(search.Root, focus);
+        WatchShownFolder(null);
+        Title = $"Leaflet - 検索: {search.Query} - {search.Root}";
+        var index = await IndexForAsync(search.Root);
+        if (version != _thumbnailVersion) return;
+        if (index is null)
+        {
+            FillThumbnails([], null, focus, version, "フォルダーを読めませんでした");
+            PageStatus.Text = "";
+            return;
+        }
+        var found = await Task.Run(() => index.Search(search.Root, query, SearchLimit + 1));
+        if (version != _thumbnailVersion) return;
+        var more = found.Count > SearchLimit;
+        if (more) found.RemoveAt(SearchLimit);
+        var (lastPage, marked) = ReadingMarks();
+        var items = found.Select(e => new ThumbnailItem(e, lastPage(e.Path), marked(e.Path))).ToList();
+        FillThumbnails(items, select, focus, version, "見つかりません");
+        PageStatus.Text = more ? $"{SearchLimit:N0} 件以上" : $"{items.Count:N0} 件";
+        if (more) StatusText.Text = $"{SearchLimit:N0} 件までを出しています。言葉を足して絞り込んでください";
+    }
+
+    /// <summary>
+    /// The index to search <paramref name="root"/> with: a known one at once (read again in the background when
+    /// old), or else a new walk of the folders, awaited. Null when the walk failed or was stopped.
+    /// </summary>
+    private async Task<FolderIndex?> IndexForAsync(string root)
+    {
+        var index = await Task.Run(() => _folderSearch.Find(root));
+        if (index is null) return await WalkAsync(root);
+        if (!_folderSearch.IsFresh(root, DateTime.UtcNow)) _ = RefreshInBackgroundAsync(root);
+        return index;
+    }
+
+    private async Task RefreshInBackgroundAsync(string root)
+    {
+        if (await WalkAsync(root) is not null) await UpdateSearchResultsAsync(always: false);
+    }
+
+    /// <summary>
+    /// Reads the folders under <paramref name="root"/> into the index. A walk of it (or of a folder above it)
+    /// that is running is waited for instead; any other walk is stopped.
+    /// </summary>
+    private Task<FolderIndex?> WalkAsync(string root)
+    {
+        if (_walkTask is { } running && _walkRoot is { } walking && FolderIndex.IsSameOrUnder(root, walking)) return running;
+        _walkCancel?.Cancel();
+        var cancel = new CancellationTokenSource();
+        _walkCancel = cancel;
+        _walkRoot = root;
+        var progress = new Progress<int>(count =>
+        {
+            if (IsSearchShown && FolderIndex.IsSameOrUnder(_search!.Root, root)) StatusText.Text = $"フォルダーを読んでいます… {count:N0}";
+        });
+        _walkTask = Walk();
+        return _walkTask;
+
+        async Task<FolderIndex?> Walk()
+        {
+            try
+            {
+                if (IsSearchShown) StatusText.Text = "フォルダーを読んでいます…";
+                return await _folderSearch.RefreshAsync(root, progress, cancel.Token);
+            }
+            catch (OperationCanceledException)
+            {
+                return null;
+            }
+            catch (Exception ex)
+            {
+                System.Diagnostics.Trace.TraceWarning($"フォルダーを読めませんでした: {root}: {ex}");
+                return null;
+            }
+            finally
+            {
+                if (_walkCancel == cancel)
+                {
+                    _walkCancel = null;
+                    _walkTask = null;
+                    _walkRoot = null;
+                }
+                cancel.Dispose();
+            }
+        }
+    }
+
+    /// <summary>
+    /// After the folders were read again: shows the results anew, keeping the selection and the focus.
+    /// Unless <paramref name="always"/>, only when they changed.
+    /// </summary>
+    private async Task UpdateSearchResultsAsync(bool always)
+    {
+        if (!IsSearchShown || _search is not { } search) return;
+        var query = new NameQuery(search.Query);
+        if (!always && !query.IsEmpty && Thumbs.ItemsSource is List<ThumbnailItem> shown
+            && await Task.Run(() => _folderSearch.Find(search.Root)) is { } index)
+        {
+            var found = await Task.Run(() => index.Search(search.Root, query, SearchLimit));
+            if (shown.Select(i => i.Path).SequenceEqual(found.Select(f => f.Path), StringComparer.OrdinalIgnoreCase))
+            {
+                if (IsSearchShown && _search == search && StatusText.Text.StartsWith("フォルダーを読んでいます", StringComparison.Ordinal))
+                {
+                    StatusText.Text = "";
+                }
+                return;
+            }
+        }
+        if (!IsSearchShown || _search != search) return;
+        if (!always && query.IsEmpty) return;  // the folder's own contents do not come from the index
+        await ShowSearchAsync(search, (Thumbs.SelectedItem as ThumbnailItem)?.Path, Thumbs.IsKeyboardFocusWithin);
+    }
+
+    /// <summary>What was typed before going through the history, put back by Esc or by going past the ends.</summary>
+    private string _typedQuery = "";
+
+    /// <summary>Set while the history puts its words in the box (the history stays open; the search runs).</summary>
+    private bool _fillingFromHistory;
+
+    /// <summary>
+    /// ↑ / ↓ in the search box: opens the history (↓ at the newest, ↑ at the oldest) or moves in it, putting the
+    /// words in the box and searching for them. Past either end, the words typed come back.
+    /// </summary>
+    private void MoveInSearchHistory(int step)
+    {
+        var history = _settings.SearchHistory;
+        if (history.Count == 0) return;
+        int index;
+        if (!SearchHistoryPopup.IsOpen)
+        {
+            _typedQuery = SearchBox.Text;
+            SearchHistoryList.ItemsSource = history.ToList();
+            SearchHistoryPopup.IsOpen = true;
+            index = step > 0 ? 0 : history.Count - 1;
+        }
+        else
+        {
+            index = SearchHistoryList.SelectedIndex + step;
+            var count = SearchHistoryList.Items.Count;
+            // -1 stands for the words typed, between the last and the first.
+            if (index < -1) index = count - 1;
+            else if (index >= count) index = -1;
+        }
+        SearchHistoryList.SelectedIndex = index;
+        if (index >= 0) SearchHistoryList.ScrollIntoView(SearchHistoryList.SelectedItem);
+        PutInSearchBox(index >= 0 ? (string)SearchHistoryList.SelectedItem : _typedQuery);
+    }
+
+    private void PutInSearchBox(string text)
+    {
+        _fillingFromHistory = true;
+        SearchBox.Text = text;
+        SearchBox.CaretIndex = text.Length;
+        _fillingFromHistory = false;
+    }
+
+    /// <param name="restore">Put back the words typed before going through the history (Esc).</param>
+    private void CloseSearchHistory(bool restore)
+    {
+        if (!SearchHistoryPopup.IsOpen) return;
+        SearchHistoryPopup.IsOpen = false;
+        if (restore) PutInSearchBox(_typedQuery);
+    }
+
+    private async void SearchHistoryItem_Click(object sender, MouseButtonEventArgs e)
+    {
+        if (sender is not ListBoxItem { DataContext: string query }) return;
+        e.Handled = true;
+        CloseSearchHistory(restore: false);
+        PutInSearchBox(query);
+        SearchBox.Focus();
+        await SearchNowAsync();
+    }
+
+    private void SearchBox_LostKeyboardFocus(object sender, KeyboardFocusChangedEventArgs e) => CloseSearchHistory(restore: false);
+
+    private void SearchBox_TextChanged(object sender, TextChangedEventArgs e)
+    {
+        if (_settingSearchText || _search is null) return;
+        // Typing closes the history; the words it put in are searched like typed ones.
+        if (!_fillingFromHistory) CloseSearchHistory(restore: false);
+        if (_searchTimer is null)
+        {
+            _searchTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(200) };
+            _searchTimer.Tick += async (_, _) => await SearchNowAsync();
+        }
+        _searchTimer.Stop();
+        _searchTimer.Start();
+    }
+
+    /// <summary>Searches for the words in the box (when the typing pauses, or on Enter).</summary>
+    private async Task SearchNowAsync()
+    {
+        _searchTimer?.Stop();
+        if (_search is not { } search || search.Query == SearchBox.Text) return;
+        await ShowSearchAsync(search with { Query = SearchBox.Text }, select: null, focus: false);
+    }
+
+    /// <summary>Esc, Backspace, the back button or ✕: ends the search and shows its folder, with the result selected (or the folder holding it).</summary>
+    private async Task CloseSearchAsync()
+    {
+        if (_search is not { } search) return;
+        var selected = (Thumbs.SelectedItem as ThumbnailItem)?.Path;
+        EndSearch();
+        string? select = null;
+        if (selected is not null && FolderIndex.IsSameOrUnder(selected, search.Root))
+        {
+            // The item directly in the folder that holds the result.
+            var relative = Path.GetRelativePath(search.Root, selected);
+            select = Path.Combine(search.Root, relative.Split('\\')[0]);
+        }
+        await BrowseFolderAsync(search.Root, select, force: true, focus: true);
+    }
+
+    private async void CloseSearch_Click(object sender, RoutedEventArgs e) => await CloseSearchAsync();
+
+    /// <summary>Forgets the search and hides its bar. A walk of the folders for it stops.</summary>
+    private void EndSearch()
+    {
+        _searchTimer?.Stop();
+        _walkCancel?.Cancel();
+        _search = null;
+        SearchBar.Visibility = Visibility.Collapsed;
     }
 
     /// <summary>
@@ -568,21 +962,85 @@ public partial class MainWindow : Window
     private void Thumbs_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
         if (Thumbs.SelectedItem is not ThumbnailItem item) return;
-        StatusText.Text = item.Name;
+        // A search result is told with where it is under the folder searched.
+        var count = Thumbs.SelectedItems.Count;
+        StatusText.Text = count > 1 ? $"{count} 個を選んでいます"
+            : IsSearchShown ? Path.GetRelativePath(_search!.Root, item.Path) : item.Name;
         if (_syncingSelection || !ReferenceEquals(FileList.ItemsSource, Thumbs.ItemsSource)) return;
-        _syncingSelection = true;
-        FileList.SelectedItem = item;
-        FileList.ScrollIntoView(item);
-        _syncingSelection = false;
+        CopySelection(e, FileList);
     }
 
     private void FileList_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
-        if (_syncingSelection || _thumbnailFolder is null || FileList.SelectedItem is not ThumbnailItem item) return;
+        if (_syncingSelection || _thumbnailFolder is null || FileList.SelectedItem is not ThumbnailItem
+            || !ReferenceEquals(FileList.ItemsSource, Thumbs.ItemsSource))
+        {
+            return;
+        }
+        CopySelection(e, Thumbs);
+    }
+
+    /// <summary>Makes the same change of the selection in the other list (both show the thumbnail items).</summary>
+    private void CopySelection(SelectionChangedEventArgs e, ListBox other)
+    {
         _syncingSelection = true;
-        Thumbs.SelectedItem = item;
-        Thumbs.ScrollIntoView(item);
-        _syncingSelection = false;
+        try
+        {
+            foreach (var removed in e.RemovedItems) other.SelectedItems.Remove(removed);
+            foreach (var added in e.AddedItems)
+            {
+                if (!other.SelectedItems.Contains(added)) other.SelectedItems.Add(added);
+            }
+            if (e.AddedItems.Count > 0) other.ScrollIntoView(e.AddedItems[^1]!);
+        }
+        finally
+        {
+            _syncingSelection = false;
+        }
+    }
+
+    private async void OnPreviewMouseDown(object sender, MouseButtonEventArgs e)
+    {
+        ShowMenuForAWhile();
+        // The mouse's back and forward buttons: see BackButtonAsync and ForwardButtonAsync.
+        // Handling them also keeps Windows from turning them into browser commands as well.
+        if (e.ChangedButton == MouseButton.XButton1)
+        {
+            e.Handled = true;
+            await BackButtonAsync();
+        }
+        else if (e.ChangedButton == MouseButton.XButton2)
+        {
+            e.Handled = true;
+            await ForwardButtonAsync();
+        }
+    }
+
+    /// <summary>
+    /// The forward button (the mouse's, or the browser-forward key): with a book shown, one page as → does
+    /// (back with right binding, on with left binding). On the thumbnails it does nothing.
+    /// </summary>
+    private async Task ForwardButtonAsync()
+    {
+        if (_thumbnailFolder is not null || _cache is null) return;
+        await (_layout.Binding == Binding.Right ? StepBack() : StepForward());
+    }
+
+    /// <summary>
+    /// The back button (the mouse's, or the browser-back key a mouse utility may send instead): on the
+    /// thumbnails it goes up to the folder above (like Backspace); with a book open it goes back to the
+    /// shelf (like Esc). With neither it does nothing, where Esc would quit.
+    /// </summary>
+    private async Task BackButtonAsync()
+    {
+        if (_thumbnailFolder is not null)
+        {
+            await ThumbnailsUpAsync();
+            return;
+        }
+        if (_cache is null) return;
+        if (_isFullScreen) ToggleFullScreen();
+        await BackToShelfAsync();
     }
 
     /// <summary>
@@ -593,12 +1051,20 @@ public partial class MainWindow : Window
     {
         if (_cache is null) return;
         var book = _cache.Book is ArchiveBook archive ? archive.Path : _cache.Book.Location;
+        // A book found by a search goes back to that search, with the book selected.
+        if (_search is { } search && FolderIndex.IsSameOrUnder(book, search.Root))
+        {
+            await BrowseFolderAsync(search.Root, select: book, force: true, focus: true, search);
+            return;
+        }
+        EndSearch();
         if (Path.GetDirectoryName(book.TrimEnd('\\')) is { } folder) await BrowseFolderAsync(folder, select: book, force: true, focus: true);
         else await BrowseFolderAsync(book, select: null, force: true, focus: true);  // a drive root: its own subfolders
     }
 
     private async void Thumbs_PreviewKeyDown(object sender, KeyEventArgs e)
     {
+        if (e.OriginalSource is TextBox) return;  // a name edited in place
         var key = e.Key == Key.System ? e.SystemKey : e.Key;
         if (key == Key.Enter && Keyboard.Modifiers == ModifierKeys.None)
         {
@@ -615,7 +1081,11 @@ public partial class MainWindow : Window
 
     private async void ThumbItem_MouseDoubleClick(object sender, MouseButtonEventArgs e)
     {
-        if (e.ChangedButton != MouseButton.Left || sender is not ListBoxItem { DataContext: ThumbnailItem item }) return;
+        if (e.ChangedButton != MouseButton.Left || sender is not ListBoxItem { DataContext: ThumbnailItem item }
+            || (e.OriginalSource is DependencyObject source && FindAncestor<TextBox>(source) is not null))
+        {
+            return;
+        }
         e.Handled = true;
         await OpenThumbnailAsync(item);
     }
@@ -697,11 +1167,13 @@ public partial class MainWindow : Window
         {
             start = _settings.ResumePage(book.Location, names, lastSpreadFirst: Math.Max(1, names.Count - 2)) ?? 0;
         }
-        await ShowBookAsync(book, nav => nav.At(start), revealInTree);
+        await ShowBookAsync(book, nav => nav.At(start), revealInTree, keepSearch: _openingFromSearch);
     }
 
-    private async Task ShowBookAsync(IBook book, Func<SpreadNavigator, Spread?> start, bool revealInTree)
+    /// <param name="keepSearch">Keep the search the book was found by (or the book next to it), to go back to it.</param>
+    private async Task ShowBookAsync(IBook book, Func<SpreadNavigator, Spread?> start, bool revealInTree, bool keepSearch = false)
     {
+        if (!keepSearch) EndSearch();
         HideThumbnails();
         _cache?.Dispose();
         _cache = new PageCache(book);
@@ -754,7 +1226,7 @@ public partial class MainWindow : Window
                 }
                 // Page moves are accepted again from here: the new book's first move must go through.
                 _switchingBook = false;
-                await ShowBookAsync(book, nav => openAtEnd ? nav.LastSpread() : nav.FirstSpread(), revealInTree: true);
+                await ShowBookAsync(book, nav => openAtEnd ? nav.LastSpread() : nav.FirstSpread(), revealInTree: true, keepSearch: true);
                 return;
             }
         }
@@ -900,6 +1372,22 @@ public partial class MainWindow : Window
         // An open menu uses the arrow keys and Enter itself.
         if (Keyboard.FocusedElement is MenuItem || MainMenu.IsKeyboardFocusWithin) return;
 
+        // A name edited in place (F2) keeps the keys for typing: Enter keeps the name, Esc puts it back.
+        if (Keyboard.FocusedElement is TextBox { Tag: "rename" } renameBox)
+        {
+            if (key == Key.Enter)
+            {
+                e.Handled = true;
+                await CommitRenameAsync(renameBox);
+            }
+            else if (key == Key.Escape)
+            {
+                e.Handled = true;
+                CancelRename(renameBox);
+            }
+            return;
+        }
+
         // Tab and Shift+Tab move only between the address bar, the tree, the list and the image.
         if (key == Key.Tab && Keyboard.Modifiers is ModifierKeys.None or ModifierKeys.Shift)
         {
@@ -920,11 +1408,57 @@ public partial class MainWindow : Window
             AddBookmark();
             return;
         }
+        if (ctrl && key == Key.F)
+        {
+            e.Handled = true;
+            await StartSearchAsync();
+            return;
+        }
+        // The search box keeps the keys for typing, except these.
+        if (SearchBox.IsKeyboardFocusWithin && key is not (Key.F5 or Key.F11))
+        {
+            if (key is Key.Up or Key.Down && Keyboard.Modifiers == ModifierKeys.None)
+            {
+                // ↑ / ↓ go through the words searched before.
+                e.Handled = true;
+                MoveInSearchHistory(key == Key.Down ? 1 : -1);
+            }
+            else if (key == Key.Escape)
+            {
+                e.Handled = true;
+                if (SearchHistoryPopup.IsOpen) CloseSearchHistory(restore: true);
+                else await CloseSearchAsync();
+            }
+            else if (key == Key.Enter && Keyboard.Modifiers == ModifierKeys.None)
+            {
+                // To the results, after searching for what was typed last.
+                e.Handled = true;
+                CloseSearchHistory(restore: false);
+                await SearchNowAsync();
+                if (_search is { } search) _settings.RememberSearch(search.Query);
+                if (IsSearchShown && Thumbs.HasItems) FocusInside(Thumbs);
+            }
+            return;
+        }
+        // Ctrl+C / X / V, Delete, F2 and Ctrl+Shift+N on the thumbnails, the file list showing them and the tree.
+        if (key is Key.C or Key.X or Key.V or Key.Delete or Key.F2 or Key.N)
+        {
+            e.Handled = true;
+            if (await HandleFileKeyAsync(key)) return;
+            e.Handled = false;
+        }
         if (key == Key.F5 && Keyboard.Modifiers == ModifierKeys.None)
         {
             e.Handled = true;
             await RefreshTreeAsync();
-            if (_thumbnailFolder is { } shown)
+            if (IsSearchShown && _search is { } search)
+            {
+                // The folders are read again for the search too.
+                _thumbnails.ForgetMissing();
+                await WalkAsync(search.Root);
+                await UpdateSearchResultsAsync(always: true);
+            }
+            else if (_thumbnailFolder is { } shown)
             {
                 _thumbnails.ForgetMissing();
                 await ShowThumbnailsAsync(shown, (Thumbs.SelectedItem as ThumbnailItem)?.Path, Thumbs.IsKeyboardFocusWithin);
@@ -935,6 +1469,18 @@ public partial class MainWindow : Window
         {
             e.Handled = true;
             ToggleFullScreen();
+            return;
+        }
+        if (key == Key.BrowserBack)
+        {
+            e.Handled = true;
+            await BackButtonAsync();
+            return;
+        }
+        if (key == Key.BrowserForward)
+        {
+            e.Handled = true;
+            await ForwardButtonAsync();
             return;
         }
         // Esc in full screen goes back to the window and to the shelf the book is on.
@@ -950,7 +1496,9 @@ public partial class MainWindow : Window
         if ((key == Key.Escape && Keyboard.Modifiers == ModifierKeys.None) || (ctrl && key == Key.F4))
         {
             e.Handled = true;
-            if (key == Key.Escape && _cache is null) Close();
+            // Esc on the search results ends the search (rather than quitting).
+            if (key == Key.Escape && IsSearchShown) await CloseSearchAsync();
+            else if (key == Key.Escape && _cache is null) Close();
             else await BackToShelfAsync();
             return;
         }
@@ -1001,7 +1549,7 @@ public partial class MainWindow : Window
     }
 
     /// <summary>The places Tab goes round, in order.</summary>
-    private FrameworkElement[] FocusStops => [AddressBox, FolderTree, FileList, Thumbs.IsVisible ? Thumbs : Viewer];
+    private FrameworkElement[] FocusStops => [AddressBox, FolderTree, FileList, SearchBox, Thumbs.IsVisible ? Thumbs : Viewer];
 
     private void MoveFocus(bool forward)
     {
@@ -1094,6 +1642,7 @@ public partial class MainWindow : Window
 
     private async void FileList_PreviewMouseLeftButtonUp(object sender, MouseButtonEventArgs e)
     {
+        FileDrag_PreviewMouseLeftButtonUp(sender, e);
         if (FileList.SelectedItem is PageItem item) await GoToPage(item.Index);
     }
 

@@ -22,12 +22,15 @@ public enum NodeKind
 /// While a folder node is expanded its folder is watched, and its children follow what is on disk;
 /// expanding it again also lists it again.
 /// </summary>
-public sealed class TreeNode : INotifyPropertyChanged
+public sealed class TreeNode : INotifyPropertyChanged, Files.IFileItem
 {
     private static readonly TreeNode Placeholder = new("…", "", NodeKind.Folder, null, null);
 
     private bool _isExpanded;
     private bool _isSelected;
+    private bool _isRenaming;
+    private bool _isDropTarget;
+    private bool _isCut;
     private Task? _loading;
     private FileSystemWatcher? _watcher;
     private DispatcherTimer? _refreshTimer;
@@ -80,6 +83,45 @@ public sealed class TreeNode : INotifyPropertyChanged
             {
                 StopWatching();
             }
+        }
+    }
+
+    /// <summary>A folder or archive on disk that can be copied, moved, renamed or deleted (not a root of the tree, not inside an archive).</summary>
+    public bool IsFileItem => Parent is not null && Kind is NodeKind.Folder or NodeKind.Archive && Path.Length > 0;
+
+    /// <summary>A folder or drive files can be put in.</summary>
+    public bool IsFolderItem => Kind is NodeKind.Folder or NodeKind.Drive && Path.Length > 0;
+
+    public bool IsRenaming
+    {
+        get => _isRenaming;
+        set
+        {
+            if (_isRenaming == value) return;
+            _isRenaming = value;
+            OnPropertyChanged();
+        }
+    }
+
+    public bool IsDropTarget
+    {
+        get => _isDropTarget;
+        set
+        {
+            if (_isDropTarget == value) return;
+            _isDropTarget = value;
+            OnPropertyChanged();
+        }
+    }
+
+    public bool IsCut
+    {
+        get => _isCut;
+        set
+        {
+            if (_isCut == value) return;
+            _isCut = value;
+            OnPropertyChanged();
         }
     }
 

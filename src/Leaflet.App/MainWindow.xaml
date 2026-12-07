@@ -3,6 +3,7 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:controls="clr-namespace:Leaflet.App.Controls"
         xmlns:sys="clr-namespace:System;assembly=System.Runtime"
+        xmlns:files="clr-namespace:Leaflet.App.Files"
         Title="Leaflet" Width="1600" Height="1000"
         Icon="Assets/Leaflet.ico"
         WindowStartupLocation="CenterScreen"
@@ -93,7 +94,15 @@
                 </Grid.RowDefinitions>
                 <DockPanel Grid.Row="0">
                     <TextBlock DockPanel.Dock="Top" Text="フォルダ" Margin="4,2" />
-                    <TreeView x:Name="FolderTree" SelectedItemChanged="FolderTree_SelectedItemChanged">
+                    <TreeView x:Name="FolderTree" SelectedItemChanged="FolderTree_SelectedItemChanged" AllowDrop="True"
+                              DragEnter="FileDrop_DragOver" DragOver="FileDrop_DragOver" DragLeave="FileDrop_DragLeave" Drop="FileDrop_Drop"
+                              PreviewMouseLeftButtonDown="FileDrag_PreviewMouseLeftButtonDown" PreviewMouseMove="FileDrag_PreviewMouseMove"
+                              PreviewMouseLeftButtonUp="FileDrag_PreviewMouseLeftButtonUp"
+                              PreviewMouseRightButtonDown="FolderTree_PreviewMouseRightButtonDown"
+                              ContextMenuOpening="FileMenu_ContextMenuOpening">
+                        <TreeView.ContextMenu>
+                            <ContextMenu />
+                        </TreeView.ContextMenu>
                         <TreeView.ItemContainerStyle>
                             <Style TargetType="TreeViewItem">
                                 <Setter Property="IsExpanded" Value="{Binding IsExpanded, Mode=TwoWay}" />
@@ -103,10 +112,27 @@
                         </TreeView.ItemContainerStyle>
                         <TreeView.ItemTemplate>
                             <HierarchicalDataTemplate ItemsSource="{Binding Children}">
-                                <StackPanel Orientation="Horizontal">
-                                    <Image Source="{Binding Icon}" Width="16" Height="16" Margin="0,0,4,0" />
-                                    <TextBlock Text="{Binding Name}" />
-                                </StackPanel>
+                                <Border x:Name="Row" Background="Transparent" BorderBrush="Transparent" BorderThickness="1" Padding="1,0">
+                                    <StackPanel x:Name="Content" Orientation="Horizontal">
+                                        <Image Source="{Binding Icon}" Width="16" Height="16" Margin="0,0,4,0" />
+                                        <TextBlock x:Name="NameText" Text="{Binding Name}" />
+                                        <TextBox x:Name="RenameBox" Tag="rename" Visibility="Collapsed" MinWidth="120" Padding="0"
+                                                 IsVisibleChanged="RenameBox_IsVisibleChanged" LostKeyboardFocus="RenameBox_LostKeyboardFocus" />
+                                    </StackPanel>
+                                </Border>
+                                <HierarchicalDataTemplate.Triggers>
+                                    <DataTrigger Binding="{Binding IsDropTarget}" Value="True">
+                                        <Setter TargetName="Row" Property="Background" Value="#CCE8FF" />
+                                        <Setter TargetName="Row" Property="BorderBrush" Value="#99D1FF" />
+                                    </DataTrigger>
+                                    <DataTrigger Binding="{Binding IsCut}" Value="True">
+                                        <Setter TargetName="Content" Property="Opacity" Value="0.5" />
+                                    </DataTrigger>
+                                    <DataTrigger Binding="{Binding IsRenaming}" Value="True">
+                                        <Setter TargetName="NameText" Property="Visibility" Value="Collapsed" />
+                                        <Setter TargetName="RenameBox" Property="Visibility" Value="Visible" />
+                                    </DataTrigger>
+                                </HierarchicalDataTemplate.Triggers>
                             </HierarchicalDataTemplate>
                         </TreeView.ItemTemplate>
                     </TreeView>
@@ -115,13 +141,26 @@
                 <ListView x:Name="FileList" Grid.Row="2" SelectionMode="Extended"
                           PreviewMouseLeftButtonUp="FileList_PreviewMouseLeftButtonUp" KeyUp="FileList_KeyUp"
                           MouseDoubleClick="FileList_MouseDoubleClick" SelectionChanged="FileList_SelectionChanged"
-                          SizeChanged="FileList_SizeChanged" ScrollViewer.ScrollChanged="FileList_ScrollChanged">
+                          SizeChanged="FileList_SizeChanged" ScrollViewer.ScrollChanged="FileList_ScrollChanged"
+                          AllowDrop="True" DragEnter="FileDrop_DragOver" DragOver="FileDrop_DragOver"
+                          DragLeave="FileDrop_DragLeave" Drop="FileDrop_Drop"
+                          PreviewMouseLeftButtonDown="FileDrag_PreviewMouseLeftButtonDown" PreviewMouseMove="FileDrag_PreviewMouseMove"
+                          ContextMenuOpening="FileMenu_ContextMenuOpening">
+                    <ListView.ContextMenu>
+                        <ContextMenu />
+                    </ListView.ContextMenu>
                     <ListView.ItemContainerStyle>
                         <Style TargetType="ListViewItem">
                             <Setter Property="HorizontalContentAlignment" Value="Stretch" />
                             <Style.Triggers>
                                 <DataTrigger Binding="{Binding IsShown}" Value="True">
                                     <Setter Property="Foreground" Value="Red" />
+                                </DataTrigger>
+                                <DataTrigger Binding="{Binding IsCut}" Value="True">
+                                    <Setter Property="Opacity" Value="0.5" />
+                                </DataTrigger>
+                                <DataTrigger Binding="{Binding IsDropTarget}" Value="True">
+                                    <Setter Property="Background" Value="#CCE8FF" />
                                 </DataTrigger>
                             </Style.Triggers>
                         </Style>
@@ -145,7 +184,53 @@
 
             <GridSplitter x:Name="MainSplitter" Grid.Column="1" HorizontalAlignment="Stretch" VerticalAlignment="Stretch" ResizeDirection="Columns" />
 
-            <controls:SpreadView x:Name="Viewer" Grid.Column="2"
+            <Grid Grid.Column="2">
+            <Grid.RowDefinitions>
+                <RowDefinition Height="Auto" />
+                <RowDefinition Height="*" />
+            </Grid.RowDefinitions>
+
+            <!-- Ctrl+F: the folders and archives under a folder whose names match, shown as thumbnails below. -->
+            <Border x:Name="SearchBar" Grid.Row="0" Visibility="Collapsed" Background="#202020"
+                    BorderBrush="#333" BorderThickness="0,0,0,1" Padding="6,4">
+                <DockPanel>
+                    <Button DockPanel.Dock="Right" Content="✕" Width="24" Margin="6,0,0,0" Padding="0"
+                            Background="Transparent" Foreground="#CCCCCC" BorderThickness="0"
+                            ToolTip="検索を閉じる (Esc)" Click="CloseSearch_Click" Focusable="False" />
+                    <TextBlock x:Name="SearchScope" DockPanel.Dock="Right" Foreground="#999999" Margin="8,0,0,0"
+                               VerticalAlignment="Center" MaxWidth="420" TextTrimming="CharacterEllipsis" />
+                    <TextBlock DockPanel.Dock="Left" Text="検索" Foreground="#DDDDDD" VerticalAlignment="Center" Margin="0,0,6,0" />
+                    <TextBox x:Name="SearchBox" VerticalContentAlignment="Center" Padding="2"
+                             TextChanged="SearchBox_TextChanged" LostKeyboardFocus="SearchBox_LostKeyboardFocus" />
+                </DockPanel>
+            </Border>
+
+            <!-- ↑ / ↓ in the search box: the words searched before, newest first. The focus stays in the box. -->
+            <Popup x:Name="SearchHistoryPopup" PlacementTarget="{Binding ElementName=SearchBox}" Placement="Bottom"
+                   StaysOpen="False" AllowsTransparency="True">
+                <Border Background="White" BorderBrush="#888" BorderThickness="1"
+                        MinWidth="{Binding ActualWidth, ElementName=SearchBox}">
+                    <ListBox x:Name="SearchHistoryList" Focusable="False" BorderThickness="0" MaxHeight="320"
+                             ScrollViewer.HorizontalScrollBarVisibility="Disabled">
+                        <ListBox.Resources>
+                            <!-- The list never has the focus: show its selection as if it had. -->
+                            <SolidColorBrush x:Key="{x:Static SystemColors.InactiveSelectionHighlightBrushKey}"
+                                             Color="{x:Static SystemColors.HighlightColor}" />
+                            <SolidColorBrush x:Key="{x:Static SystemColors.InactiveSelectionHighlightTextBrushKey}"
+                                             Color="{x:Static SystemColors.HighlightTextColor}" />
+                        </ListBox.Resources>
+                        <ListBox.ItemContainerStyle>
+                            <Style TargetType="ListBoxItem">
+                                <Setter Property="Focusable" Value="False" />
+                                <Setter Property="Padding" Value="6,3" />
+                                <EventSetter Event="PreviewMouseLeftButtonUp" Handler="SearchHistoryItem_Click" />
+                            </Style>
+                        </ListBox.ItemContainerStyle>
+                    </ListBox>
+                </Border>
+            </Popup>
+
+            <controls:SpreadView x:Name="Viewer" Grid.Row="1"
                                  MouseWheel="Viewer_MouseWheel"
                                  MouseDown="Viewer_MouseDown"
                                  ContextMenuOpening="Viewer_ContextMenuOpening">
@@ -155,15 +240,24 @@
             </controls:SpreadView>
 
             <!-- The subfolders and archives of a folder without images, in place of the image. -->
-            <ListBox x:Name="Thumbs" Grid.Column="2" Visibility="Collapsed"
-                     Background="Black" BorderThickness="0" Padding="4" SelectionMode="Single"
+            <ListBox x:Name="Thumbs" Grid.Row="1" Visibility="Collapsed"
+                     Background="Black" BorderThickness="0" Padding="4" SelectionMode="Extended"
                      ScrollViewer.HorizontalScrollBarVisibility="Disabled"
                      VirtualizingPanel.IsVirtualizing="False"
                      ScrollViewer.ScrollChanged="Thumbs_ScrollChanged" SizeChanged="Thumbs_SizeChanged"
                      PreviewKeyDown="Thumbs_PreviewKeyDown" PreviewMouseWheel="Thumbs_PreviewMouseWheel"
-                     SelectionChanged="Thumbs_SelectionChanged">
+                     SelectionChanged="Thumbs_SelectionChanged"
+                     AllowDrop="True" DragEnter="FileDrop_DragOver" DragOver="FileDrop_DragOver"
+                     DragLeave="FileDrop_DragLeave" Drop="FileDrop_Drop"
+                     PreviewMouseLeftButtonDown="FileDrag_PreviewMouseLeftButtonDown" PreviewMouseMove="FileDrag_PreviewMouseMove"
+                     PreviewMouseLeftButtonUp="FileDrag_PreviewMouseLeftButtonUp"
+                     ContextMenuOpening="FileMenu_ContextMenuOpening">
+                <ListBox.ContextMenu>
+                    <ContextMenu />
+                </ListBox.ContextMenu>
                 <ListBox.Resources>
                     <BooleanToVisibilityConverter x:Key="Visible" />
+                    <files:CollapsedWhenTrue x:Key="Hidden" />
                     <sys:Double x:Key="ThumbPictureWidth">135</sys:Double>
                     <sys:Double x:Key="ThumbPictureHeight">180</sys:Double>
                     <sys:Double x:Key="ThumbCellWidth">143</sys:Double>
@@ -192,6 +286,11 @@
                                             <Setter TargetName="Frame" Property="Background" Value="#40508CFF" />
                                             <Setter TargetName="Frame" Property="BorderBrush" Value="#6E9CFF" />
                                         </Trigger>
+                                        <!-- Files dragged over a folder would go into it. -->
+                                        <DataTrigger Binding="{Binding IsDropTarget}" Value="True">
+                                            <Setter TargetName="Frame" Property="Background" Value="#5560A0FF" />
+                                            <Setter TargetName="Frame" Property="BorderBrush" Value="#9CC0FF" />
+                                        </DataTrigger>
                                     </ControlTemplate.Triggers>
                                 </ControlTemplate>
                             </Setter.Value>
@@ -202,6 +301,15 @@
                 <ListBox.ItemTemplate>
                     <DataTemplate>
                         <StackPanel Width="{DynamicResource ThumbCellWidth}">
+                            <StackPanel.Style>
+                                <Style TargetType="StackPanel">
+                                    <Style.Triggers>
+                                        <DataTrigger Binding="{Binding IsCut}" Value="True">
+                                            <Setter Property="Opacity" Value="0.45" />
+                                        </DataTrigger>
+                                    </Style.Triggers>
+                                </Style>
+                            </StackPanel.Style>
                             <Grid Width="{DynamicResource ThumbPictureWidth}" Height="{DynamicResource ThumbPictureHeight}">
                                 <Border Background="#1C1C1C" Visibility="{Binding IsLoading, Converter={StaticResource Visible}}" />
                                 <Border BorderBrush="#333" BorderThickness="1" Visibility="{Binding ShowsIcon, Converter={StaticResource Visible}}" />
@@ -235,13 +343,22 @@
                                     </TextBlock.Effect>
                                 </TextBlock>
                             </Grid>
-                            <TextBlock Text="{Binding Name}" Foreground="#DDDDDD" Margin="0,4,0,0"
-                                       TextAlignment="Center" TextWrapping="Wrap" TextTrimming="CharacterEllipsis"
-                                       Height="32" ToolTip="{Binding Name}" />
+                            <Grid Margin="0,4,0,0" Height="32">
+                                <TextBlock Text="{Binding Name}" Foreground="#DDDDDD"
+                                           TextAlignment="Center" TextWrapping="Wrap" TextTrimming="CharacterEllipsis"
+                                           ToolTip="{Binding Name}"
+                                           Visibility="{Binding IsRenaming, Converter={StaticResource Hidden}}" />
+                                <!-- F2: the name edited in place. -->
+                                <TextBox Tag="rename" TextWrapping="Wrap" AcceptsReturn="False" Padding="0"
+                                         VerticalScrollBarVisibility="Disabled" TextAlignment="Center"
+                                         Visibility="{Binding IsRenaming, Converter={StaticResource Visible}}"
+                                         IsVisibleChanged="RenameBox_IsVisibleChanged" LostKeyboardFocus="RenameBox_LostKeyboardFocus" />
+                            </Grid>
                         </StackPanel>
                     </DataTemplate>
                 </ListBox.ItemTemplate>
             </ListBox>
+            </Grid>
         </Grid>
     </DockPanel>
     </Grid>

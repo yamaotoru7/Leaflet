@@ -14,6 +14,22 @@ public sealed class AppSettingsTests : IDisposable
     }
 
     [Fact]
+    public void SearchHistoryKeepsTheLatestOnceAndOnlySoMany()
+    {
+        var settings = new AppSettings();
+        settings.RememberSearch("one piece");
+        settings.RememberSearch("  ");
+        settings.RememberSearch("作者 03");
+        settings.RememberSearch(" ONE PIECE ");
+
+        Assert.Equal(["ONE PIECE", "作者 03"], settings.SearchHistory);
+
+        for (var i = 0; i < 30; i++) settings.RememberSearch($"q{i}");
+        Assert.Equal(AppSettings.MaxSearchHistory, settings.SearchHistory.Count);
+        Assert.Equal("q29", settings.SearchHistory[0]);
+    }
+
+    [Fact]
     public void ResumesAtTheRememberedPage()
     {
         var settings = new AppSettings();

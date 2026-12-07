@@ -134,6 +134,26 @@ public sealed partial class FolderTreeModel
             && (location.Length == root.Length || location[root.Length] == '\\');
     }
 
+    /// <summary>The folder nodes already listed for <paramref name="folder"/> (it may be under more than one root), without listing anything.</summary>
+    public List<TreeNode> FindListed(string folder)
+    {
+        folder = folder.TrimEnd('\\');
+        var found = new List<TreeNode>();
+        foreach (var root in Roots.Where(r => IsUnder(folder, r.Path)))
+        {
+            var node = root;
+            foreach (var segment in folder[root.Path.TrimEnd('\\').Length..].Split('\\', StringSplitOptions.RemoveEmptyEntries))
+            {
+                if (!node.IsLoaded) { node = null; break; }
+                node = node.Children.FirstOrDefault(c => c.Kind is NodeKind.Folder or NodeKind.Drive
+                    && string.Equals(c.Name, segment, StringComparison.OrdinalIgnoreCase));
+                if (node is null) break;
+            }
+            if (node is not null) found.Add(node);
+        }
+        return found;
+    }
+
     /// <summary>
     /// Expands the tree down to <paramref name="location"/> and returns the deepest node reached
     /// (the node itself when the whole path was found), or null when no root matches.
