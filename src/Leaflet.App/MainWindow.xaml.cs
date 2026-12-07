@@ -6,6 +6,7 @@ using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Threading;
 using Leaflet.App.Imaging;
+using Leaflet.App.Thumbnails;
 using Leaflet.App.Tree;
 using Leaflet.App.Updates;
 using Leaflet.Core.Updates;
@@ -13,6 +14,7 @@ using System.Net.Http;
 using System.Runtime.InteropServices;
 using Leaflet.Core.Books;
 using Leaflet.Core.Settings;
+using Leaflet.Core.Thumbnails;
 using Leaflet.Core.Viewing;
 using Microsoft.Win32;
 
@@ -28,9 +30,6 @@ public partial class MainWindow : Window
     private readonly FolderTreeModel _tree = new();
     private int _queuedMoves;
     private bool _switchingBook;
-
-    /// <summary>The image was closed with Esc while the book stays open in the list.</summary>
-    private bool _imageClosed;
 
     /// <summary>Reading past the last page opens the next book (Leeyes: [MOVE] LastFileMove=1).</summary>
     private bool _moveToNextBook = true;
@@ -62,9 +61,28 @@ public partial class MainWindow : Window
     private ReleaseInfo? _availableUpdate;
     private bool _checkingUpdate;
 
+    private readonly ThumbnailLoader _thumbnails;
+
+    /// <summary>The folder the thumbnail list shows, or null when the list is hidden.</summary>
+    private string? _thumbnailFolder;
+
+    /// <summary>Counts the folders shown in the thumbnail list, so that a slow listing of an old one is dropped.</summary>
+    private int _thumbnailVersion;
+
+    /// <summary>How to show a folder that is being selected in the tree on behalf of the thumbnail list.</summary>
+    private sealed record ThumbnailRequest(string Folder, string? Select, bool Force, bool Focus);
+
+    private ThumbnailRequest? _thumbnailRequest;
+
+    private static readonly int[] ThumbnailSizes = [120, 180, 240];
+
     public MainWindow()
     {
         InitializeComponent();
+        // The disk cache of the thumbnails sits next to the settings (a development build keeps its own).
+        var thumbnailStore = new ThumbnailStore(Path.Combine(Path.GetDirectoryName(Path.GetFullPath(SettingsPath))!, "Thumbnails"));
+        _thumbnails = new ThumbnailLoader(Dispatcher, thumbnailStore);
+        _ = Task.Run(thumbnailStore.Prune);
         try
         {
             _settings = AppSettings.Load(SettingsPath);
@@ -234,6 +252,7 @@ public partial class MainWindow : Window
         _moveToNextBook = _settings.MoveToNextBook;
         Viewer.Options = _layout;
         if (Enum.TryParse<BitmapScalingMode>(_settings.Scaling, out var scaling)) Viewer.ScalingMode = scaling;
+        SetThumbnailSize(_settings.ThumbnailSize);
         LeftColumn.Width = new GridLength(Math.Max(120, _settings.LeftPaneWidth));
         var share = Math.Clamp(_settings.TreeShare, 0.1, 0.9);
         TreeRow.Height = new GridLength(share, GridUnitType.Star);
@@ -265,6 +284,7 @@ public partial class MainWindow : Window
         _settings.Layout = _layout;
         _settings.MoveToNextBook = _moveToNextBook;
         _settings.Scaling = Viewer.ScalingMode.ToString();
+        _settings.ThumbnailSize = _thumbnailSize;
         if (!_isFullScreen)
         {
             _settings.LeftPaneWidth = LeftColumn.ActualWidth;
@@ -273,7 +293,7 @@ public partial class MainWindow : Window
             var bounds = WindowState == WindowState.Normal ? new Rect(Left, Top, Width, Height) : RestoreBounds;
             _settings.Window = new WindowPlacement(bounds.Left, bounds.Top, bounds.Width, bounds.Height, WindowState == WindowState.Maximized);
         }
-        _settings.LastLocation = _cache?.Book.Location;
+        _settings.LastLocation = _cache?.Book.Location ?? _thumbnailFolder;
         try
         {
             _settings.Save(SettingsPath);
@@ -298,11 +318,14 @@ public partial class MainWindow : Window
                 break;
             case NodeKind.Folder or NodeKind.Drive when node.Path.Length > 0:
                 // A folder is opened only when it holds images itself, as a book of those images.
-                // Any other folder closes the book that is open, so its image does not stay on screen.
-                var hasImages = await Task.Run(() => HasImages(node.Path));
+                // Any other folder closes the book that is open and shows its subfolders and archives as thumbnails.
+                // The thumbnail list may ask for the thumbnails of a folder with images too (going up, the menu).
+                var request = _thumbnailRequest is { } r && AppSettings.SameLocation(r.Folder, node.Path) ? r : null;
+                _thumbnailRequest = null;
+                var hasImages = request is not { Force: true } && await Task.Run(() => HasImages(node.Path));
                 if (!ReferenceEquals(FolderTree.SelectedItem, node)) return;  // another node was picked meanwhile
                 if (hasImages) await OpenAsync(node.Path, revealInTree: false);
-                else CloseBook(node.Path);
+                else await ShowThumbnailsAsync(node.Path, request?.Select, request?.Focus ?? false);
                 break;
         }
     }
@@ -359,6 +382,277 @@ public partial class MainWindow : Window
         if (node is not null) node.IsSelected = true;
     }
 
+    // ---- Thumbnails -------------------------------------------------------------------------
+    //
+    // A folder without images shows its subfolders and archives as thumbnails in place of the image
+    // (docs/02-thumbnails.md). The list follows the tree: opening a folder in it selects that folder in
+    // the tree, which then shows the folder's thumbnails or opens it as a book.
+
+    private int _thumbnailSize = 180;
+    private bool _thumbnailRequestQueued;
+
+    /// <summary>Shows the thumbnails of <paramref name="folder"/> in place of the image, closing the open book.</summary>
+    /// <param name="select">The item to select (the folder that was left by going up), or null for the first.</param>
+    /// <param name="focus">Give the list the focus (when moving inside it); otherwise the focus stays, e.g. in the tree.</param>
+    private async Task ShowThumbnailsAsync(string folder, string? select, bool focus)
+    {
+        CloseBook(folder);
+        var version = ++_thumbnailVersion;
+        _thumbnailFolder = folder;
+        _thumbnails.Clear();
+        AddressBox.Text = folder;
+        Title = "Leaflet - " + folder;
+        var hadFocus = Viewer.IsKeyboardFocusWithin;
+        Viewer.Visibility = Visibility.Collapsed;
+        Thumbs.Visibility = Visibility.Visible;
+        if (hadFocus) focus = true;  // the focus was on the image, which is gone
+        StatusText.Text = "読み込んでいます: " + folder;
+
+        List<FileSystemInfo> children;
+        try
+        {
+            children = await Task.Run(() => FolderListing.Children(folder));
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException)
+        {
+            if (version != _thumbnailVersion) return;
+            Thumbs.ItemsSource = null;
+            FileList.ItemsSource = null;
+            PageStatus.Text = "";
+            StatusText.Text = "開けません: " + ex.Message;
+            return;
+        }
+        if (version != _thumbnailVersion) return;
+
+        // Where each book was left and which have bookmarks, for the bar and the star on the thumbnails.
+        var lastPages = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        foreach (var position in _settings.Positions) lastPages.TryAdd(position.Location.TrimEnd('\\'), position.PageIndex);
+        var marked = _settings.Bookmarks.Select(b => b.Location.TrimEnd('\\')).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        var items = children
+            .Select(c => new ThumbnailItem(c, lastPages.TryGetValue(c.FullName, out var page) ? page : null, marked.Contains(c.FullName)))
+            .ToList();
+        Thumbs.ItemsSource = items;
+        // The file list shows the same items, and the two keep the same one selected.
+        FileList.ItemsSource = items;
+        SizeStatus.Text = "";
+        PageStatus.Text = $"{items.Count} 個";
+        StatusText.Text = items.Count == 0 ? "フォルダーも書庫もありません" : "";
+        var selected = (select is null ? null : items.FirstOrDefault(i => AppSettings.SameLocation(i.Path, select))) ?? items.FirstOrDefault();
+        Thumbs.SelectedItem = selected;
+        Thumbs.UpdateLayout();
+        if (selected is not null) Thumbs.ScrollIntoView(selected);
+        if (focus)
+        {
+            // The arrow keys go on from the item that has the focus: wait for the items to be laid out.
+            Thumbs.Focus();
+            _ = Dispatcher.BeginInvoke(DispatcherPriority.Loaded, () =>
+            {
+                if (version == _thumbnailVersion) FocusInside(Thumbs);
+            });
+        }
+        RequestVisibleThumbnails();
+    }
+
+    /// <summary>Hides the thumbnail list (a book is being shown).</summary>
+    private void HideThumbnails()
+    {
+        if (_thumbnailFolder is null) return;
+        var hadFocus = Thumbs.IsKeyboardFocusWithin;
+        _thumbnailFolder = null;
+        _thumbnailVersion++;
+        _thumbnails.Clear();
+        Thumbs.Visibility = Visibility.Collapsed;
+        Thumbs.ItemsSource = null;
+        Viewer.Visibility = Visibility.Visible;
+        if (hadFocus) Viewer.Focus();
+    }
+
+    /// <summary>
+    /// Moves the tree to <paramref name="folder"/>, which then shows it. With <paramref name="force"/>,
+    /// a folder that holds images is shown as thumbnails too instead of being opened as a book.
+    /// </summary>
+    private async Task BrowseFolderAsync(string folder, string? select, bool force, bool focus)
+    {
+        if (FolderTree.SelectedItem is TreeNode current && AppSettings.SameLocation(current.Path, folder))
+        {
+            // Already selected: the tree would not report a change.
+            await ShowThumbnailsAsync(folder, select, focus);
+            return;
+        }
+        _thumbnailRequest = new ThumbnailRequest(folder, select, force, focus);
+        var node = await _tree.RevealAsync(folder);
+        if (node is null || !AppSettings.SameLocation(node.Path, folder))
+        {
+            // Not in the tree (under a hidden system folder, say): show it all the same.
+            _thumbnailRequest = null;
+            await ShowThumbnailsAsync(folder, select, focus);
+            return;
+        }
+        node.IsSelected = true;
+    }
+
+    private async Task OpenThumbnailAsync(ThumbnailItem item)
+    {
+        if (item.IsArchive) await OpenAsync(item.Path);
+        else await BrowseFolderAsync(item.Path, select: null, force: false, focus: true);
+    }
+
+    /// <summary>Goes up to the folder above the one shown, with the one left selected.</summary>
+    private async Task ThumbnailsUpAsync()
+    {
+        if (_thumbnailFolder is not { } folder || Path.GetDirectoryName(folder.TrimEnd('\\')) is not { } parent) return;
+        await BrowseFolderAsync(parent, select: folder, force: true, focus: true);
+    }
+
+    /// <summary>
+    /// View menu: the thumbnails of the folder selected in the tree, or of the folder that holds the archive
+    /// open now (with the archive selected).
+    /// </summary>
+    private async Task ShowThumbnailsOfCurrentAsync()
+    {
+        if (_thumbnailFolder is not null) return;
+        var node = FolderTree.SelectedItem as TreeNode;
+        var location = node?.Path is { Length: > 0 } selected ? selected : _cache?.Book.Location;
+        if (location is null) return;
+        var isFolder = node is not null && AppSettings.SameLocation(node.Path, location)
+            ? node.Kind is NodeKind.Folder or NodeKind.Drive
+            : _cache?.Book is FolderBook;
+        if (isFolder)
+        {
+            await BrowseFolderAsync(location, select: null, force: true, focus: true);
+            return;
+        }
+        var archive = BookOpener.SplitArchivePath(location)?.Archive ?? location;
+        if (Path.GetDirectoryName(archive) is { } folder) await BrowseFolderAsync(folder, select: archive, force: true, focus: true);
+    }
+
+    /// <summary>Asks for the pictures on screen and of the screen after it, once the layout has settled.</summary>
+    private void RequestVisibleThumbnails()
+    {
+        if (_thumbnailRequestQueued) return;
+        _thumbnailRequestQueued = true;
+        Dispatcher.BeginInvoke(DispatcherPriority.Background, () =>
+        {
+            _thumbnailRequestQueued = false;
+            if (_thumbnailFolder is null || Thumbs.ItemsSource is not List<ThumbnailItem> items
+                || FindChild<ScrollViewer>(Thumbs) is not { } scroller)
+            {
+                return;
+            }
+            var screen = new Rect(0, 0, scroller.ViewportWidth, scroller.ViewportHeight);
+            var next = new Rect(0, 0, scroller.ViewportWidth, scroller.ViewportHeight * 2);
+            var onScreen = new List<ThumbnailItem>();
+            var after = new List<ThumbnailItem>();
+            foreach (var item in items)
+            {
+                if (item.IsLoaded || Thumbs.ItemContainerGenerator.ContainerFromItem(item) is not ListBoxItem container
+                    || !container.IsVisible)
+                {
+                    continue;
+                }
+                var bounds = container.TransformToAncestor(scroller).TransformBounds(new Rect(container.RenderSize));
+                if (bounds.IntersectsWith(screen)) onScreen.Add(item);
+                else if (bounds.IntersectsWith(next)) after.Add(item);
+            }
+            _thumbnails.Want(onScreen.Concat(after));
+        });
+    }
+
+    private void Thumbs_ScrollChanged(object sender, ScrollChangedEventArgs e) => RequestVisibleThumbnails();
+
+    private void Thumbs_SizeChanged(object sender, SizeChangedEventArgs e) => RequestVisibleThumbnails();
+
+    /// <summary>Set while one list copies its selection to the other.</summary>
+    private bool _syncingSelection;
+
+    private void Thumbs_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (Thumbs.SelectedItem is not ThumbnailItem item) return;
+        StatusText.Text = item.Name;
+        if (_syncingSelection || !ReferenceEquals(FileList.ItemsSource, Thumbs.ItemsSource)) return;
+        _syncingSelection = true;
+        FileList.SelectedItem = item;
+        FileList.ScrollIntoView(item);
+        _syncingSelection = false;
+    }
+
+    private void FileList_SelectionChanged(object sender, SelectionChangedEventArgs e)
+    {
+        if (_syncingSelection || _thumbnailFolder is null || FileList.SelectedItem is not ThumbnailItem item) return;
+        _syncingSelection = true;
+        Thumbs.SelectedItem = item;
+        Thumbs.ScrollIntoView(item);
+        _syncingSelection = false;
+    }
+
+    /// <summary>
+    /// Esc: closes the book and goes back to the shelf, the thumbnails of the folder that holds the book,
+    /// with the book selected. Enter (or a double-click) on it opens it again where it was left.
+    /// </summary>
+    private async Task BackToShelfAsync()
+    {
+        if (_cache is null) return;
+        var book = _cache.Book is ArchiveBook archive ? archive.Path : _cache.Book.Location;
+        if (Path.GetDirectoryName(book.TrimEnd('\\')) is { } folder) await BrowseFolderAsync(folder, select: book, force: true, focus: true);
+        else await BrowseFolderAsync(book, select: null, force: true, focus: true);  // a drive root: its own subfolders
+    }
+
+    private async void Thumbs_PreviewKeyDown(object sender, KeyEventArgs e)
+    {
+        var key = e.Key == Key.System ? e.SystemKey : e.Key;
+        if (key == Key.Enter && Keyboard.Modifiers == ModifierKeys.None)
+        {
+            e.Handled = true;
+            if (Thumbs.SelectedItem is ThumbnailItem item) await OpenThumbnailAsync(item);
+        }
+        else if ((key == Key.Back && Keyboard.Modifiers == ModifierKeys.None)
+                 || (key == Key.Up && Keyboard.Modifiers == ModifierKeys.Alt))
+        {
+            e.Handled = true;
+            await ThumbnailsUpAsync();
+        }
+    }
+
+    private async void ThumbItem_MouseDoubleClick(object sender, MouseButtonEventArgs e)
+    {
+        if (e.ChangedButton != MouseButton.Left || sender is not ListBoxItem { DataContext: ThumbnailItem item }) return;
+        e.Handled = true;
+        await OpenThumbnailAsync(item);
+    }
+
+    /// <summary>Ctrl+wheel changes the size of the thumbnails.</summary>
+    private void Thumbs_PreviewMouseWheel(object sender, MouseWheelEventArgs e)
+    {
+        if (!Keyboard.Modifiers.HasFlag(ModifierKeys.Control)) return;
+        e.Handled = true;
+        var index = Array.IndexOf(ThumbnailSizes, _thumbnailSize);
+        index = Math.Clamp(index + (e.Delta > 0 ? 1 : -1), 0, ThumbnailSizes.Length - 1);
+        SetThumbnailSize(ThumbnailSizes[index]);
+    }
+
+    private void SetThumbnailSize(int height)
+    {
+        _thumbnailSize = ThumbnailSizes.Contains(height) ? height : 180;
+        var width = Math.Round(_thumbnailSize * 0.75);
+        Thumbs.Resources["ThumbPictureHeight"] = (double)_thumbnailSize;
+        Thumbs.Resources["ThumbPictureWidth"] = width;
+        Thumbs.Resources["ThumbCellWidth"] = Math.Max(width, 100) + 8;
+        if (Thumbs.SelectedItem is { } selected) Thumbs.ScrollIntoView(selected);
+        RequestVisibleThumbnails();
+    }
+
+    private async void ShowThumbnails_Click(object sender, RoutedEventArgs e) => await ShowThumbnailsOfCurrentAsync();
+
+    private void ThumbnailSizeMenu_SubmenuOpened(object sender, RoutedEventArgs e)
+    {
+        if (e.OriginalSource != ThumbnailSizeMenu) return;
+        ThumbnailSizeMenu.Items.Clear();
+        foreach (var (name, size) in new[] { ("小", 120), ("中", 180), ("大", 240) })
+        {
+            ThumbnailSizeMenu.Items.Add(Item(name, _thumbnailSize == size, () => SetThumbnailSize(size), size == 180 ? "Ctrl+ホイール" : null));
+        }
+    }
+
     // ---- Opening ----------------------------------------------------------------------------
 
     /// <summary>Opens a folder, an archive, a folder inside an archive, or the folder of an image file.</summary>
@@ -380,6 +674,12 @@ public partial class MainWindow : Window
         if (book.Pages.Count == 0)
         {
             book.Dispose();
+            // A folder without images (typed in the address bar, the last one shown) shows its thumbnails.
+            if (book is FolderBook folder)
+            {
+                await BrowseFolderAsync(folder.Path, select: null, force: false, focus: false);
+                return;
+            }
             StatusText.Text = "画像がありません: " + path;
             return;
         }
@@ -402,6 +702,7 @@ public partial class MainWindow : Window
 
     private async Task ShowBookAsync(IBook book, Func<SpreadNavigator, Spread?> start, bool revealInTree)
     {
+        HideThumbnails();
         _cache?.Dispose();
         _cache = new PageCache(book);
         _items = book.Pages.Select((p, i) => new PageItem(i, p)).ToList();
@@ -526,7 +827,6 @@ public partial class MainWindow : Window
 
     private void Show(Spread spread, PageImage[] pages)
     {
-        _imageClosed = false;
         _settings.Remember(_cache!.Book.Location, spread.First, _items[spread.First].Entry.Name, DateTime.Now);
         foreach (var item in _items.Skip(_spread.First).Take(_spread.Count)) item.IsShown = false;
         _spread = spread;
@@ -624,6 +924,11 @@ public partial class MainWindow : Window
         {
             e.Handled = true;
             await RefreshTreeAsync();
+            if (_thumbnailFolder is { } shown)
+            {
+                _thumbnails.ForgetMissing();
+                await ShowThumbnailsAsync(shown, (Thumbs.SelectedItem as ThumbnailItem)?.Path, Thumbs.IsKeyboardFocusWithin);
+            }
             return;
         }
         if (key == Key.F11)
@@ -632,21 +937,21 @@ public partial class MainWindow : Window
             ToggleFullScreen();
             return;
         }
-        // Esc in full screen goes back to the window with the image closed (the list has the focus).
+        // Esc in full screen goes back to the window and to the shelf the book is on.
         if (key == Key.Escape && _isFullScreen)
         {
             e.Handled = true;
             ToggleFullScreen();
-            CloseImage();
+            await BackToShelfAsync();
             return;
         }
-        // Leeyes: Esc (and Ctrl+F4) closes the image (the book stays open in the list).
-        // Esc with no image on screen quits the app.
+        // Esc (and Ctrl+F4) closes the book and shows the thumbnails of its folder with the book selected.
+        // Esc with no book open quits the app, as in Leeyes.
         if ((key == Key.Escape && Keyboard.Modifiers == ModifierKeys.None) || (ctrl && key == Key.F4))
         {
             e.Handled = true;
-            if (key == Key.Escape && (_cache is null || _imageClosed)) Close();
-            else CloseImage();
+            if (key == Key.Escape && _cache is null) Close();
+            else await BackToShelfAsync();
             return;
         }
 
@@ -658,9 +963,9 @@ public partial class MainWindow : Window
         }
 
         // Enter toggles full screen from anywhere (also right after picking a book in the tree),
-        // except in the address bar (opens the path) and in the list while the image is closed (shows it).
+        // except in the address bar (opens the path) and in the thumbnails or the file list showing them (opens the item).
         if (key == Key.Enter && Keyboard.Modifiers == ModifierKeys.None && !AddressBox.IsKeyboardFocusWithin
-            && !(_imageClosed && FileList.IsKeyboardFocusWithin))
+            && !(_thumbnailFolder is not null && FileList.IsKeyboardFocusWithin) && !Thumbs.IsKeyboardFocusWithin)
         {
             e.Handled = true;
             ToggleFullScreen();
@@ -668,7 +973,7 @@ public partial class MainWindow : Window
         }
 
         // In the list with the image shown, ↑ and ↓ move by spread (the selection follows the spread).
-        if (FileList.IsKeyboardFocusWithin && !_imageClosed && _cache is not null
+        if (FileList.IsKeyboardFocusWithin && _cache is not null
             && Keyboard.Modifiers == ModifierKeys.None && key is Key.Down or Key.Up)
         {
             e.Handled = true;
@@ -676,8 +981,9 @@ public partial class MainWindow : Window
             return;
         }
 
-        // The address bar, the tree and the list use the arrow keys themselves.
-        if (AddressBox.IsKeyboardFocusWithin || FolderTree.IsKeyboardFocusWithin || FileList.IsKeyboardFocusWithin) return;
+        // The address bar, the tree and the lists use the arrow keys themselves.
+        if (AddressBox.IsKeyboardFocusWithin || FolderTree.IsKeyboardFocusWithin || FileList.IsKeyboardFocusWithin
+            || Thumbs.IsKeyboardFocusWithin) return;
 
         Func<Task>? action = key switch
         {
@@ -695,7 +1001,7 @@ public partial class MainWindow : Window
     }
 
     /// <summary>The places Tab goes round, in order.</summary>
-    private FrameworkElement[] FocusStops => [AddressBox, FolderTree, FileList, Viewer];
+    private FrameworkElement[] FocusStops => [AddressBox, FolderTree, FileList, Thumbs.IsVisible ? Thumbs : Viewer];
 
     private void MoveFocus(bool forward)
     {
@@ -719,7 +1025,7 @@ public partial class MainWindow : Window
         Control? container = stop switch
         {
             TreeView tree when tree.SelectedItem is TreeNode node => FindTreeItem(tree, node),
-            ListView list when list.SelectedItem is { } item => list.ItemContainerGenerator.ContainerFromItem(item) as ListViewItem,
+            ListBox list when list.SelectedItem is { } item => list.ItemContainerGenerator.ContainerFromItem(item) as ListBoxItem,
             _ => null,
         };
         if (container is not null && container.Focus()) return true;
@@ -734,11 +1040,10 @@ public partial class MainWindow : Window
 
     /// <summary>
     /// Selects the files of the spread on screen, so that the list picks up from the current page.
-    /// With the image closed, the selection made by <see cref="CloseImage"/> (or moved since) is kept.
     /// </summary>
     private void SelectShownFiles()
     {
-        if (_cache is null || _imageClosed || _items.Count == 0) return;
+        if (_cache is null || _items.Count == 0) return;
         var shown = _items.Skip(_spread.First).Take(_spread.Count).ToList();
         if (shown.Count == 0) return;
         FileList.SelectedItems.Clear();
@@ -794,13 +1099,27 @@ public partial class MainWindow : Window
 
     private async void FileList_KeyUp(object sender, KeyEventArgs e)
     {
+        // While the thumbnails are shown the list holds their items: Enter opens one, Backspace goes up.
+        if (FileList.SelectedItem is ThumbnailItem thumbnail)
+        {
+            if (e.Key == Key.Enter && Keyboard.Modifiers == ModifierKeys.None) await OpenThumbnailAsync(thumbnail);
+            else if ((e.Key == Key.Back && Keyboard.Modifiers == ModifierKeys.None) || (e.Key == Key.System && e.SystemKey == Key.Up)) await ThumbnailsUpAsync();
+            return;
+        }
         if (FileList.SelectedItem is not PageItem item) return;
-        // With the image closed the arrow keys only move the selection; Enter shows the image again.
-        // (With the image shown, ↑ and ↓ move by spread in OnPreviewKeyDown.)
-        // (With the image shown, Enter toggles full screen in OnPreviewKeyDown instead.)
-        var opens = (e.Key == Key.Enter && _imageClosed)
-            || (!_imageClosed && e.Key is Key.PageUp or Key.PageDown or Key.Home or Key.End);
-        if (opens) await GoToPage(item.Index);
+        // ↑ and ↓ move by spread in OnPreviewKeyDown, and Enter toggles full screen there.
+        if (e.Key is Key.PageUp or Key.PageDown or Key.Home or Key.End) await GoToPage(item.Index);
+    }
+
+    private async void FileList_MouseDoubleClick(object sender, MouseButtonEventArgs e)
+    {
+        if (e.ChangedButton != MouseButton.Left || FileList.SelectedItem is not ThumbnailItem item
+            || ItemsControl.ContainerFromElement(FileList, (DependencyObject)e.OriginalSource) is not ListViewItem)
+        {
+            return;
+        }
+        e.Handled = true;
+        await OpenThumbnailAsync(item);
     }
 
     // ---- File list columns -------------------------------------------------------------------
@@ -851,7 +1170,7 @@ public partial class MainWindow : Window
     }
 
     private Task GoToPage(int index) =>
-        !_imageClosed && index >= _spread.First && index <= _spread.Last ? Task.CompletedTask : MoveAsync(nav => nav.At(index));
+        index >= _spread.First && index <= _spread.Last ? Task.CompletedTask : MoveAsync(nav => nav.At(index));
 
     private async void AddressBox_KeyDown(object sender, KeyEventArgs e)
     {
@@ -881,33 +1200,7 @@ public partial class MainWindow : Window
 
     private void Exit_Click(object sender, RoutedEventArgs e) => Close();
 
-    private void CloseImage_Click(object sender, RoutedEventArgs e) => CloseImage();
-
-    /// <summary>
-    /// Closes the image only, as Leeyes does on Esc: the view goes blank and the pages that were shown
-    /// stay selected in the file list, which gets the focus. The book stays open; Enter or a click in the
-    /// list (or any page move) shows an image again.
-    /// </summary>
-    private void CloseImage()
-    {
-        if (_cache is null || _imageClosed) return;
-        _imageClosed = true;
-        Viewer.Pages = [];
-        Title = "Leaflet - " + _cache.Book.Location;
-        var shown = _items.Skip(_spread.First).Take(_spread.Count).ToList();
-        FileList.SelectedItems.Clear();
-        foreach (var item in shown)
-        {
-            item.IsShown = false;
-            FileList.SelectedItems.Add(item);
-        }
-        StatusText.Text = $"{shown.Count} 個のオブジェクトを選択";
-        if (shown.Count == 0) return;
-        FileList.ScrollIntoView(shown[0]);
-        FileList.UpdateLayout();
-        if (FileList.ItemContainerGenerator.ContainerFromItem(shown[0]) is ListViewItem container) container.Focus();
-        else FileList.Focus();
-    }
+    private async void CloseBook_Click(object sender, RoutedEventArgs e) => await BackToShelfAsync();
 
     /// <summary>
     /// Closes the open book altogether: the image, the file list and the cache. The address shows
@@ -921,7 +1214,6 @@ public partial class MainWindow : Window
         _items = [];
         FileList.ItemsSource = null;
         _spread = default;
-        _imageClosed = false;
         Viewer.Pages = [];
         Title = "Leaflet";
         AddressBox.Text = location;
@@ -1090,7 +1382,8 @@ public partial class MainWindow : Window
         AddressPanel.Visibility = visibility;
         StatusPanel.Visibility = visibility;
         PlaceMenu(overlay: _isFullScreen);
-        Viewer.Focus();
+        if (Thumbs.IsVisible) FocusInside(Thumbs);
+        else Viewer.Focus();
     }
 
     // ---- Menu in full screen ----------------------------------------------------------------

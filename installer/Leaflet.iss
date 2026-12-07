@@ -4,7 +4,7 @@
 ; 設定と読んだ位置（%LocalAppData%\Leaflet\settings.json）はアンインストールでも消さない。
 
 #ifndef AppVersion
-  #define AppVersion "0.1.5"
+  #define AppVersion "0.2.0"
 #endif
 #ifndef PublishDir
   #define PublishDir "..\.work\publish"

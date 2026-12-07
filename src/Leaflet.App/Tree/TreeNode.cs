@@ -249,10 +249,8 @@ public sealed class TreeNode : INotifyPropertyChanged
 
     private List<TreeNode> ListFolder()
     {
-        var dir = new DirectoryInfo(Path);
-        return dir.EnumerateFileSystemInfos()
-            .Where(i => i is DirectoryInfo d ? !d.Attributes.HasFlag(FileAttributes.System) : FileTypes.IsArchive(i.Name))
-            .OrderBy(i => i.Name, NaturalComparer.Instance)
+        // Folders first, then archives, each in natural order.
+        return FolderListing.Children(Path)
             .Select(i => i is DirectoryInfo
                 ? new TreeNode(i.Name, i.FullName, NodeKind.Folder, this, ShellInfo.TypeIcon(folder: true))
                 : new TreeNode(i.Name, i.FullName, NodeKind.Archive, this, ShellInfo.TypeIcon(folder: false, i.Extension)))

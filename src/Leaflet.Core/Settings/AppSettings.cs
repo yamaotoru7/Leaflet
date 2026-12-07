@@ -48,6 +48,9 @@ public sealed class AppSettings
     /// <summary>Reading past the last page opens the next book.</summary>
     public bool MoveToNextBook { get; set; } = true;
 
+    /// <summary>Height of a picture in the thumbnail list, in pixels (small 120, medium 180, large 240).</summary>
+    public int ThumbnailSize { get; set; } = 180;
+
     /// <summary>The book open when the app was closed, reopened at start.</summary>
     public string? LastLocation { get; set; }
 

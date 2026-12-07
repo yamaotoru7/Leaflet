@@ -53,6 +53,21 @@ public sealed class BookWalkerTests : IDisposable
     }
 
     [Fact]
+    public void FoldersComeBeforeArchivesAsInTheTree()
+    {
+        // e\  1.zip  2\ (images): the tree lists the folder 2 first, then 1.zip.
+        Archive("e\\1.zip");
+        Image("e\\2\\1.jpg");
+
+        Assert.Equal(Combine("e\\2"), BookWalker.Find(Combine("d\\3.zip"), forward: true));
+        Assert.Equal(Combine("e\\1.zip"), BookWalker.Find(Combine("e\\2"), forward: true));
+        Assert.Equal(Combine("e\\2"), BookWalker.Find(Combine("e\\1.zip"), forward: false));
+        Assert.Equal(
+            ["2", "1.zip"],
+            FolderListing.Children(Combine("e")).Select(i => i.Name));
+    }
+
+    [Fact]
     public void FromAFolderInsideAnArchiveMovesOnFromTheArchive()
     {
         Assert.Equal(Combine("a\\2.zip"), BookWalker.Find(Combine("a\\1.zip\\vol1"), forward: true));

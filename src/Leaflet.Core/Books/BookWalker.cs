@@ -6,8 +6,9 @@ namespace Leaflet.Core.Books;
 /// end of a folder, on to the folder after it.
 /// </summary>
 /// <remarks>
-/// Books in a folder are its subfolders and archives in natural name order. A folder that holds
-/// images itself comes before its subfolders. Whether an archive holds images is not checked here;
+/// Books in a folder are its subfolders and then its archives, each in natural name order, as the
+/// folder tree lists them (<see cref="FolderListing"/>). A folder that holds images itself comes before
+/// its subfolders. Whether an archive holds images is not checked here;
 /// the caller skips books that turn out to be empty.
 /// </remarks>
 public static class BookWalker
@@ -61,23 +62,9 @@ public static class BookWalker
         return !forward && HasImages(path) ? path : null;
     }
 
-    /// <summary>Subfolders and archives of a folder in natural order. Unreadable folders have none.</summary>
-    private static List<string> Children(string folder)
-    {
-        try
-        {
-            var dir = new DirectoryInfo(folder);
-            return dir.EnumerateFileSystemInfos()
-                .Where(i => i is DirectoryInfo d ? !d.Attributes.HasFlag(FileAttributes.System) : FileTypes.IsArchive(i.Name))
-                .OrderBy(i => i.Name, NaturalComparer.Instance)
-                .Select(i => i.FullName)
-                .ToList();
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            return [];
-        }
-    }
+    /// <summary>Subfolders and archives of a folder in the tree's order. Unreadable folders have none.</summary>
+    private static List<string> Children(string folder) =>
+        FolderListing.ChildrenOrNone(folder).Select(i => i.FullName).ToList();
 
     private static bool HasImages(string folder)
     {

@@ -92,6 +92,47 @@ public sealed class ArchiveBook : IBook
         return folders.Order(NaturalComparer.Instance).ToList();
     }
 
+    /// <summary>
+    /// Reads only the first page of an archive (the page a book of the whole archive opens at), for a
+    /// thumbnail, with the number of pages of that book. Returns null when the archive holds no images.
+    /// </summary>
+    /// <param name="solidLimit">
+    /// In a solid archive, the first page is reached by decompressing what comes before it in the stream.
+    /// When more than this many bytes would have to be decompressed, gives up with an exception.
+    /// </param>
+    public static (string Name, byte[] Bytes, int PageCount)? ReadFirstPage(string path, long solidLimit)
+    {
+        using var archive = OpenArchive(path);
+        var images = archive.Entries
+            .Where(e => !e.IsDirectory && e.Key is not null && FileTypes.IsImage(e.Key))
+            .ToList();
+        var first = images.MinBy(e => NormalizeName(e.Key!), PathComparer.Instance);
+        if (first is null) return null;
+        var name = NormalizeName(first.Key!);
+        if (!archive.IsSolid) return (name, ReadAll(first.OpenEntryStream(), first.Size), images.Count);
+
+        long skipped = 0;
+        using var reader = archive.ExtractAllEntries();
+        while (reader.MoveToNextEntry())
+        {
+            var entry = reader.Entry;
+            if (entry.Key == first.Key && !entry.IsDirectory) return (name, ReadAll(reader.OpenEntryStream(), entry.Size), images.Count);
+            skipped += Math.Max(0, entry.Size);
+            if (skipped > solidLimit) throw new InvalidDataException("先頭のページが書庫の奥にあるため、読むのをやめました。");
+        }
+        throw new InvalidDataException("書庫の中にこのファイルが見つかりません。");
+    }
+
+    private static byte[] ReadAll(Stream stream, long size)
+    {
+        using (stream)
+        {
+            using var buffer = new MemoryStream(size is > 0 and < int.MaxValue ? (int)size : 0);
+            stream.CopyTo(buffer);
+            return buffer.ToArray();
+        }
+    }
+
     private static IArchive OpenArchive(string path) =>
         ArchiveFactory.OpenArchive(path, new ReaderOptions
         {
