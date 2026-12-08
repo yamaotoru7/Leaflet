@@ -30,6 +30,94 @@ public sealed class CoverFinderTests : IDisposable
     }
 
     [Fact]
+    public void AFolderWithATitleImageShowsIt()
+    {
+        // "[" comes before "_": the title image is not the first image, but wins all the same.
+        Image(@"f\[a] 1.jpg");
+        Image(@"f\_TITLE.png");
+        Zip(@"f\0.zip", "1.jpg");
+        var cover = CoverFinder.Find(Combine("f"));
+        AssertCover(Combine(@"f\_TITLE.png"), false, cover);
+        Assert.Equal(2, cover!.PageCount);
+    }
+
+    [Fact]
+    public void AFolderWithoutImagesBorrowsTheTitleImageOfItsChild()
+    {
+        Image(@"f\g\1.jpg");
+        Image(@"f\g\_title.jpg");
+        AssertCover(Combine(@"f\g\_title.jpg"), false, CoverFinder.Find(Combine("f")));
+    }
+
+    [Fact]
+    public void OnlyTheExactNameIsATitle()
+    {
+        Assert.True(CoverFinder.IsTitle("_title.jpg"));
+        Assert.True(CoverFinder.IsTitle("_Title.WEBP"));
+        Assert.False(CoverFinder.IsTitle("_title2.jpg"));
+        Assert.False(CoverFinder.IsTitle("title.jpg"));
+        Assert.False(CoverFinder.IsTitle("_title.zip"));
+    }
+
+    [Fact]
+    public void AnImageFileIsItsOwnCover()
+    {
+        Image(@"f\1.jpg");
+        Image(@"f\2.jpg");
+        File.WriteAllText(Combine(@"f\readme.txt"), "");
+        AssertCover(Combine(@"f\2.jpg"), false, CoverFinder.Find(Combine(@"f\2.jpg")));
+        // The same picture as the folder it is the cover of: one file in the disk cache.
+        Assert.Equal(CoverFinder.Find(Combine("f"))!.Key, CoverFinder.Find(Combine(@"f\1.jpg"))!.Key);
+        Assert.Null(CoverFinder.Find(Combine(@"f\readme.txt")));
+    }
+
+    [Fact]
+    public void TheThumbnailListShowsTheTitleThenFoldersThenArchivesAndImagesInNaturalOrder()
+    {
+        Image(@"f\b10.jpg");
+        Image(@"f\b2.jpg");
+        Image(@"f\_title.jpg");
+        Zip(@"f\a.zip", "1.jpg");
+        Directory.CreateDirectory(Combine(@"f\z"));
+        File.WriteAllText(Combine(@"f\readme.txt"), "");
+        Assert.Equal(["_title.jpg", "z", "a.zip", "b2.jpg", "b10.jpg"], FolderListing.Entries(Combine("f")).Select(e => e.Name));
+    }
+
+    [Fact]
+    public void ATitleIsMadeFromAnArchiveAnImageOrASubfolder()
+    {
+        Zip(@"f\a.zip", "2.png", "1.webp");
+        Image(@"f\b.JPG");
+        Image(@"f\sub\x.gif");
+
+        var archive = TitleImage.ReadSource(Combine(@"f\a.zip"));
+        Assert.Equal(".webp", archive?.Extension);
+        Assert.Equal(Encoding.UTF8.GetBytes("1.webp"), archive?.Bytes);
+        Assert.Equal(".JPG", TitleImage.ReadSource(Combine(@"f\b.JPG"))?.Extension);
+        Assert.Equal(".gif", TitleImage.ReadSource(Combine(@"f\sub"))?.Extension);
+        Assert.Null(TitleImage.ReadSource(Combine(@"f\missing.zip")));
+    }
+
+    [Fact]
+    public void AWrittenTitleBecomesTheCoverOfItsFolder()
+    {
+        Image(@"f\1.jpg");
+        Image(@"f\_title.png");
+        Assert.Equal([Combine(@"f\_title.png")], TitleImage.Existing(Combine("f")));
+
+        var written = TitleImage.Write(Combine("f"), ".JPG", [7, 8]);
+        Assert.Equal(Combine(@"f\_title.jpg"), written);
+        Assert.Equal([7, 8], File.ReadAllBytes(written));
+        Assert.Equal(2, TitleImage.Existing(Combine("f")).Count);  // the old one is the caller's to remove
+        File.Delete(Combine(@"f\_title.png"));
+        AssertCover(written, false, CoverFinder.Find(Combine("f")));
+
+        TitleImage.Write(Combine("f"), ".jpg", [9]);  // written again over the same name
+        Assert.Equal([9], File.ReadAllBytes(written));
+        Assert.Equal(["1.jpg", "_title.jpg"], Directory.GetFiles(Combine("f")).Select(Path.GetFileName).Order(StringComparer.Ordinal));
+    }
+
+    [Fact]
     public void AFolderWithoutImagesBorrowsFromItsFirstChildFoldersFirst()
     {
         // f\  1.zip  2\  (the folder 2 comes first, as in the tree)  2\3\x.jpg

@@ -54,6 +54,9 @@ public sealed class AppSettings
     /// <summary>The book open when the app was closed, reopened at start.</summary>
     public string? LastLocation { get; set; }
 
+    /// <summary><see cref="LastLocation"/> is a folder whose thumbnails were shown, not a book being read.</summary>
+    public bool LastLocationIsFolder { get; set; }
+
     /// <summary>Last page of each book, most recent first.</summary>
     public List<BookPosition> Positions { get; set; } = [];
 

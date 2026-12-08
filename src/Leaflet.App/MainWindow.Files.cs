@@ -13,6 +13,7 @@ using Leaflet.Core.Books;
 using Leaflet.Core.Files;
 using Leaflet.Core.Search;
 using Leaflet.Core.Settings;
+using Leaflet.Core.Thumbnails;
 
 namespace Leaflet.App;
 
@@ -389,7 +390,7 @@ public partial class MainWindow
                 if (FileRules.Relocate(shown, from, to) is { } now && !AppSettings.SameLocation(now, shown))
                 {
                     EndSearch();
-                    await BrowseFolderAsync(now, select.FirstOrDefault(), force: true, focus: true);
+                    await BrowseFolderAsync(now, select.FirstOrDefault(), focus: true);
                     MarkCut();
                     return;
                 }
@@ -400,7 +401,7 @@ public partial class MainWindow
                 if (Path.GetDirectoryName(shown.TrimEnd('\\')) is { } above)
                 {
                     EndSearch();
-                    await BrowseFolderAsync(above, shown, force: true, focus: true);
+                    await BrowseFolderAsync(above, shown, focus: true);
                 }
             }
             else if (IsSearchShown)
@@ -446,7 +447,8 @@ public partial class MainWindow
 
     // ---- Watching the folder shown -----------------------------------------------------
 
-    private FileSystemWatcher? _shownWatcher;
+    private IDisposable? _shownWatcher;
+    private string? _shownWatched;
     private DispatcherTimer? _shownTimer;
 
     /// <summary>
@@ -455,32 +457,21 @@ public partial class MainWindow
     /// </summary>
     private void WatchShownFolder(string? folder)
     {
-        if (_shownWatcher is { } old && folder is not null && AppSettings.SameLocation(old.Path, folder)) return;
-        if (_shownWatcher is not null)
-        {
-            _shownWatcher.EnableRaisingEvents = false;
-            _shownWatcher.Dispose();
-            _shownWatcher = null;
-        }
+        if (_shownWatcher is not null && folder is not null && _shownWatched is { } old && AppSettings.SameLocation(old, folder)) return;
+        _shownWatcher?.Dispose();
+        _shownWatcher = null;
+        _shownWatched = null;
         _shownTimer?.Stop();
         if (folder is null) return;
-        try
-        {
-            var watcher = new FileSystemWatcher(folder) { IncludeSubdirectories = false, NotifyFilter = NotifyFilters.DirectoryName | NotifyFilters.FileName };
-            FileSystemEventHandler changed = (_, _) => Dispatcher.BeginInvoke(() => ScheduleRelist(watcher));
-            watcher.Created += changed;
-            watcher.Deleted += changed;
-            watcher.Renamed += (_, _) => Dispatcher.BeginInvoke(() => ScheduleRelist(watcher));
-            watcher.EnableRaisingEvents = true;
-            _shownWatcher = watcher;
-        }
-        catch (Exception ex) when (ex is ArgumentException or IOException or UnauthorizedAccessException or PlatformNotSupportedException)
-        {
-            // A folder that cannot be watched follows on F5 only.
-        }
+        // Watched from the drive's root, so that the folder is not held open (FolderWatchHub).
+        // A drive that cannot be watched follows on F5 only.
+        IDisposable? watcher = null;
+        watcher = FolderWatchHub.Shared.Watch(folder, () => Dispatcher.BeginInvoke(() => ScheduleRelist(watcher!)));
+        _shownWatcher = watcher;
+        _shownWatched = folder;
     }
 
-    private void ScheduleRelist(FileSystemWatcher watcher)
+    private void ScheduleRelist(IDisposable watcher)
     {
         if (!ReferenceEquals(watcher, _shownWatcher)) return;
         if (_shownTimer is null)
@@ -505,7 +496,17 @@ public partial class MainWindow
             _shownTimer?.Start();  // not while a name is edited or a drag is starting: later
             return;
         }
-        var children = await Task.Run(() => FolderListing.ChildrenOrNone(folder));
+        var children = await Task.Run(() =>
+        {
+            try
+            {
+                return FolderListing.Entries(folder);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException)
+            {
+                return [];
+            }
+        });
         if (!AppSettings.SameLocation(_thumbnailFolder ?? "", folder) || IsSearchShown || Thumbs.ItemsSource is not List<ThumbnailItem> shown) return;
         if (shown.Select(i => i.Path).SequenceEqual(children.Select(c => c.FullName), StringComparer.OrdinalIgnoreCase)) return;
         var keep = SelectedThumbnails().Select(i => i.Path).ToList();
@@ -704,7 +705,7 @@ public partial class MainWindow
             return FindAncestor<TreeViewItem>(source)?.DataContext is TreeNode { IsFolderItem: true } node ? (node.Path, node) : (null, null);
         }
         if (sender is not ListBox list || _thumbnailFolder is null) return (null, null);
-        if (ItemsControl.ContainerFromElement(list, source) is ListBoxItem { DataContext: ThumbnailItem { IsArchive: false } folder })
+        if (ItemsControl.ContainerFromElement(list, source) is ListBoxItem { DataContext: ThumbnailItem { IsFolderItem: true } folder })
         {
             return (folder.Path, folder);
         }
@@ -842,6 +843,10 @@ public partial class MainWindow
         }
 
         if (open is not null) menu.Items.Add(Item("開く(_O)", false, open, inTree ? null : "Enter"));
+        if (!inTree && items is [ThumbnailItem titleSource] && !CoverFinder.IsTitle(titleSource.Name))
+        {
+            menu.Items.Add(Item("タイトルにする(_L)", false, () => _ = MakeTitleAsync(titleSource)));
+        }
         if (items.Count > 0)
         {
             var first = items[0].Path;
@@ -861,6 +866,65 @@ public partial class MainWindow
         menu.Items.Add(Enabled(Item("名前の変更(_M)", false, () => BeginRename(items[0]), "F2"), items.Count == 1));
         menu.Items.Add(new Separator());
         menu.Items.Add(Enabled(Item("新しいフォルダー(_W)", false, () => _ = NewFolderAsync(pasteInto!, inTree), "Ctrl+Shift+N"), pasteInto is not null));
+    }
+
+    /// <summary>
+    /// The menu's "タイトルにする": the picture of an image, archive (its first page) or folder becomes the title
+    /// image ("_title") of the folder it is in, and so that folder's picture. An old title goes to the recycle bin.
+    /// </summary>
+    private async Task MakeTitleAsync(ThumbnailItem item)
+    {
+        if (Path.GetDirectoryName(item.Path.TrimEnd('\\')) is not { } folder) return;
+        StatusText.Text = "タイトルを作っています: " + item.Name;
+        (string Extension, byte[] Bytes)? source;
+        List<string> old;
+        try
+        {
+            (source, old) = await Task.Run(() => (TitleImage.ReadSource(item.Path), TitleImage.Existing(folder)));
+        }
+        catch (Exception ex)
+        {
+            StatusText.Text = "タイトルにできませんでした: " + ex.Message;
+            return;
+        }
+        if (source is not var (extension, bytes))
+        {
+            StatusText.Text = "画像がありません: " + item.Name;
+            return;
+        }
+        if (old.Count > 0)
+        {
+            try
+            {
+                await ShellFileOperation.DeleteAsync(OwnerHandle, old, recycle: true, confirm: false);  // asked for by the menu
+            }
+            catch (Exception ex)
+            {
+                StatusText.Text = "前のタイトルを削除できませんでした: " + ex.Message;
+                return;
+            }
+            if (await Task.Run(() => old.Any(File.Exists)))
+            {
+                StatusText.Text = "前のタイトルが残っているので、置き換えませんでした";
+                return;
+            }
+        }
+        string written;
+        try
+        {
+            written = await Task.Run(() => TitleImage.Write(folder, extension, bytes));
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            StatusText.Text = "タイトルを書き出せませんでした: " + ex.Message;
+            return;
+        }
+        // The folder watcher lists it again too; this shows it at once, with the new title selected.
+        if (_thumbnailFolder is { } shown && !IsSearchShown && AppSettings.SameLocation(shown, folder))
+        {
+            await ShowThumbnailsAsync(shown, written, Thumbs.IsKeyboardFocusWithin);
+        }
+        StatusText.Text = $"{item.Name} を {Path.GetFileName(written)} にしました";
     }
 
     private static MenuItem Enabled(MenuItem item, bool enabled)

@@ -5,6 +5,7 @@ using System.Runtime.CompilerServices;
 using System.Windows.Media;
 using System.Windows.Threading;
 using Leaflet.Core.Books;
+using Leaflet.Core.Files;
 
 namespace Leaflet.App.Tree;
 
@@ -32,7 +33,7 @@ public sealed class TreeNode : INotifyPropertyChanged, Files.IFileItem
     private bool _isDropTarget;
     private bool _isCut;
     private Task? _loading;
-    private FileSystemWatcher? _watcher;
+    private IDisposable? _watcher;
     private DispatcherTimer? _refreshTimer;
 
     public TreeNode(string name, string path, NodeKind kind, TreeNode? parent, ImageSource? icon)
@@ -235,38 +236,20 @@ public sealed class TreeNode : INotifyPropertyChanged, Files.IFileItem
     private void StartWatching()
     {
         if (_watcher is not null || Kind is not (NodeKind.Drive or NodeKind.Folder) || Path.Length == 0) return;
-        try
-        {
-            var watcher = new FileSystemWatcher(Path)
-            {
-                IncludeSubdirectories = false,
-                NotifyFilter = NotifyFilters.DirectoryName | NotifyFilters.FileName,
-            };
-            watcher.Created += OnFolderChanged;
-            watcher.Deleted += OnFolderChanged;
-            watcher.Renamed += OnFolderChanged;
-            watcher.Error += OnWatcherError;
-            watcher.EnableRaisingEvents = true;
-            _watcher = watcher;
-        }
-        catch (Exception ex) when (ex is ArgumentException or IOException or UnauthorizedAccessException or PlatformNotSupportedException)
-        {
-            // A folder that cannot be watched (gone, a share that does not allow it) is listed on expanding only.
-        }
+        // Watched from the drive's root, so that the folder is not held open (FolderWatchHub).
+        // A drive that cannot be watched is listed on expanding and on F5 only.
+        IDisposable? watcher = null;
+        watcher = FolderWatchHub.Shared.Watch(Path, () => ScheduleRefresh(watcher!));
+        _watcher = watcher;
     }
 
     private void StopWatching()
     {
         if (_watcher is null) return;
-        _watcher.EnableRaisingEvents = false;
         _watcher.Dispose();
         _watcher = null;
         _refreshTimer?.Stop();
     }
-
-    private void OnFolderChanged(object sender, FileSystemEventArgs e) => ScheduleRefresh(sender);
-
-    private void OnWatcherError(object sender, ErrorEventArgs e) => ScheduleRefresh(sender);
 
     /// <summary>Events come on a pool thread and in bursts (a copy of many files): list again once they settle.</summary>
     private void ScheduleRefresh(object watcher)

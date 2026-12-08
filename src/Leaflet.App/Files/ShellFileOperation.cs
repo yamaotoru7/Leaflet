@@ -19,6 +19,7 @@ public sealed record FileOperationResult(bool Aborted, IReadOnlyList<(string Fro
 public static class ShellFileOperation
 {
     private const uint FOF_RENAMEONCOLLISION = 0x0008;
+    private const uint FOF_NOCONFIRMATION = 0x0010;
     private const uint FOF_ALLOWUNDO = 0x0040;
     private const uint FOF_NOCONFIRMMKDIR = 0x0200;
     private const uint FOF_WANTNUKEWARNING = 0x4000;
@@ -40,8 +41,9 @@ public static class ShellFileOperation
         });
 
     /// <param name="recycle">To the recycle bin (Windows warns when a network drive has none); otherwise for good.</param>
-    public static Task<FileOperationResult> DeleteAsync(nint owner, IReadOnlyList<string> paths, bool recycle) =>
-        RunAsync(owner, FOF_WANTNUKEWARNING | (recycle ? FOF_ALLOWUNDO | FOFX_RECYCLEONDELETE : 0), (op, sink) =>
+    /// <param name="confirm">Windows asks first. Without it, only the warning that a file will be deleted for good is left.</param>
+    public static Task<FileOperationResult> DeleteAsync(nint owner, IReadOnlyList<string> paths, bool recycle, bool confirm = true) =>
+        RunAsync(owner, FOF_WANTNUKEWARNING | (recycle ? FOF_ALLOWUNDO | FOFX_RECYCLEONDELETE : 0) | (confirm ? 0 : FOF_NOCONFIRMATION), (op, sink) =>
         {
             foreach (var path in paths) op.DeleteItem(Item(path), sink);
         });

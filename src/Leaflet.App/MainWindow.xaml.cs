@@ -74,7 +74,7 @@ public partial class MainWindow : Window
     /// How to show a folder that is being selected in the tree on behalf of the thumbnail list.
     /// With <paramref name="Search"/>, the folder shows that search instead of its own contents.
     /// </summary>
-    private sealed record ThumbnailRequest(string Folder, string? Select, bool Force, bool Focus, SearchState? Search = null);
+    private sealed record ThumbnailRequest(string Folder, string? Select, bool Focus, SearchState? Search = null);
 
     /// <summary>A search (Ctrl+F) of the names under <paramref name="Root"/>.</summary>
     private sealed record SearchState(string Root, string Query);
@@ -179,8 +179,9 @@ public partial class MainWindow : Window
         if (_settingsError is not null) StatusText.Text = _settingsError;
         var args = Environment.GetCommandLineArgs();
         CheckForUpdatesOnStartup();
-        if (args.Length > 1) await OpenAsync(args[1]);
-        else if (_settings.LastLocation is { } last) await OpenAsync(last);
+        if (args.Length > 1) await OpenOrBrowseAsync(args[1], focus: false);
+        else if (_settings.LastLocation is { } last && _settings.LastLocationIsFolder) await BrowseFolderAsync(last, select: null, focus: false);
+        else if (_settings.LastLocation is { } book) await OpenAsync(book);
     }
 
     // ---- Updates ----------------------------------------------------------------------------
@@ -331,6 +332,7 @@ public partial class MainWindow : Window
             _settings.Window = new WindowPlacement(bounds.Left, bounds.Top, bounds.Width, bounds.Height, WindowState == WindowState.Maximized);
         }
         _settings.LastLocation = _cache?.Book.Location ?? _thumbnailFolder;
+        _settings.LastLocationIsFolder = _cache is null && _thumbnailFolder is not null;
         try
         {
             _settings.Save(SettingsPath);
@@ -354,15 +356,11 @@ public partial class MainWindow : Window
                 await OpenAsync(node.Path, revealInTree: false);
                 break;
             case NodeKind.Folder or NodeKind.Drive when node.Path.Length > 0:
-                // A folder is opened only when it holds images itself, as a book of those images.
-                // Any other folder closes the book that is open and shows its subfolders and archives as thumbnails.
-                // The thumbnail list may ask for the thumbnails of a folder with images too (going up, the menu).
+                // A folder closes the book that is open and shows its subfolders, archives and images as thumbnails,
+                // even when it holds images: an image (a double-click, Enter) opens the folder as a book at it.
                 var request = _thumbnailRequest is { } r && AppSettings.SameLocation(r.Folder, node.Path) ? r : null;
                 _thumbnailRequest = null;
-                var hasImages = request is not { Force: true } && await Task.Run(() => HasImages(node.Path));
-                if (!ReferenceEquals(FolderTree.SelectedItem, node)) return;  // another node was picked meanwhile
-                if (hasImages) await OpenAsync(node.Path, revealInTree: false);
-                else if (request?.Search is { } search) await ShowSearchAsync(search, request.Select, request.Focus);
+                if (request?.Search is { } search) await ShowSearchAsync(search, request.Select, request.Focus);
                 else await ShowThumbnailsAsync(node.Path, request?.Select, request?.Focus ?? false);
                 break;
         }
@@ -401,18 +399,6 @@ public partial class MainWindow : Window
         await refreshing;
     }
 
-    private static bool HasImages(string folder)
-    {
-        try
-        {
-            return Directory.EnumerateFiles(folder).Any(FileTypes.IsImage);
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            return false;
-        }
-    }
-
     /// <summary>Expands the tree to the open book and selects it.</summary>
     private async Task RevealInTree(string location)
     {
@@ -422,9 +408,9 @@ public partial class MainWindow : Window
 
     // ---- Thumbnails -------------------------------------------------------------------------
     //
-    // A folder without images shows its subfolders and archives as thumbnails in place of the image
+    // A folder shows its subfolders, archives and images as thumbnails in place of the image
     // (docs/02-thumbnails.md). The list follows the tree: opening a folder in it selects that folder in
-    // the tree, which then shows the folder's thumbnails or opens it as a book.
+    // the tree, which then shows the folder's thumbnails. Opening an image opens its folder as a book.
 
     private int _thumbnailSize = 180;
     private bool _thumbnailRequestQueued;
@@ -457,7 +443,7 @@ public partial class MainWindow : Window
         return (version, focus || hadFocus);  // the focus was on the image, which is gone
     }
 
-    /// <summary>The subfolders and archives of <paramref name="folder"/> as thumbnails.</summary>
+    /// <summary>The subfolders, archives and images of <paramref name="folder"/> as thumbnails.</summary>
     private async Task ListFolderAsync(string folder, string? select, bool focus)
     {
         (var version, focus) = BeginThumbnails(folder, focus);
@@ -467,7 +453,7 @@ public partial class MainWindow : Window
         List<FileSystemInfo> children;
         try
         {
-            children = await Task.Run(() => FolderListing.Children(folder));
+            children = await Task.Run(() => FolderListing.Entries(folder));
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException)
         {
@@ -482,7 +468,7 @@ public partial class MainWindow : Window
 
         var (lastPage, marked) = ReadingMarks();
         var items = children.Select(c => new ThumbnailItem(c, lastPage(c.FullName), marked(c.FullName))).ToList();
-        FillThumbnails(items, select, focus, version, "フォルダーも書庫もありません");
+        FillThumbnails(items, select, focus, version, "フォルダーも書庫も画像もありません");
         PageStatus.Text = $"{items.Count} 個";
     }
 
@@ -541,11 +527,10 @@ public partial class MainWindow : Window
     }
 
     /// <summary>
-    /// Moves the tree to <paramref name="folder"/>, which then shows it. With <paramref name="force"/>,
-    /// a folder that holds images is shown as thumbnails too instead of being opened as a book.
+    /// Moves the tree to <paramref name="folder"/>, which then shows its thumbnails.
     /// </summary>
     /// <param name="search">Show this search of the folder instead of its contents.</param>
-    private async Task BrowseFolderAsync(string folder, string? select, bool force, bool focus, SearchState? search = null)
+    private async Task BrowseFolderAsync(string folder, string? select, bool focus, SearchState? search = null)
     {
         if (FolderTree.SelectedItem is TreeNode current && AppSettings.SameLocation(current.Path, folder))
         {
@@ -553,7 +538,7 @@ public partial class MainWindow : Window
             await (search is null ? ShowThumbnailsAsync(folder, select, focus) : ShowSearchAsync(search, select, focus));
             return;
         }
-        _thumbnailRequest = new ThumbnailRequest(folder, select, force, focus, search);
+        _thumbnailRequest = new ThumbnailRequest(folder, select, focus, search);
         var node = await _tree.RevealAsync(folder);
         if (node is null || !AppSettings.SameLocation(node.Path, folder))
         {
@@ -567,10 +552,10 @@ public partial class MainWindow : Window
 
     private async Task OpenThumbnailAsync(ThumbnailItem item)
     {
-        // A book found by the search opens with the search kept, so that going back comes back to it.
-        // A folder that is not a book is browsed as usual, which ends the search.
+        // An archive found by the search opens with the search kept, so that going back comes back to it.
+        // A folder is browsed as usual, which ends the search.
         if (IsSearchShown) _settings.RememberSearch(_search!.Query);  // the words found something worth opening
-        if (IsSearchShown && (item.IsArchive || await Task.Run(() => HasImages(item.Path))))
+        if (IsSearchShown && item.IsArchive)
         {
             _openingFromSearch = true;
             try
@@ -583,8 +568,9 @@ public partial class MainWindow : Window
             }
             return;
         }
-        if (item.IsArchive) await OpenAsync(item.Path);
-        else await BrowseFolderAsync(item.Path, select: null, force: false, focus: true);
+        // An image opens its folder as a book at that image.
+        if (item.IsArchive || item.IsImage) await OpenAsync(item.Path);
+        else await BrowseFolderAsync(item.Path, select: null, focus: true);
     }
 
     /// <summary>Goes up to the folder above the one shown, with the one left selected. A search goes back to its folder.</summary>
@@ -596,7 +582,7 @@ public partial class MainWindow : Window
             return;
         }
         if (_thumbnailFolder is not { } folder || Path.GetDirectoryName(folder.TrimEnd('\\')) is not { } parent) return;
-        await BrowseFolderAsync(parent, select: folder, force: true, focus: true);
+        await BrowseFolderAsync(parent, select: folder, focus: true);
     }
 
     // ---- Search -----------------------------------------------------------------------------
@@ -616,7 +602,7 @@ public partial class MainWindow : Window
         if (SearchRoot() is not { } root) return;
         var select = _thumbnailFolder is { } shown && AppSettings.SameLocation(shown, root) ? (Thumbs.SelectedItem as ThumbnailItem)?.Path : null;
         var search = new SearchState(root, "");
-        await BrowseFolderAsync(root, select, force: true, focus: false, search);
+        await BrowseFolderAsync(root, select, focus: false, search);
         if (_search != search) return;  // something else was shown meanwhile
         FocusSearchBox();
         // Read the folders now, so the first search is quick.
@@ -884,7 +870,7 @@ public partial class MainWindow : Window
             var relative = Path.GetRelativePath(search.Root, selected);
             select = Path.Combine(search.Root, relative.Split('\\')[0]);
         }
-        await BrowseFolderAsync(search.Root, select, force: true, focus: true);
+        await BrowseFolderAsync(search.Root, select, focus: true);
     }
 
     private async void CloseSearch_Click(object sender, RoutedEventArgs e) => await CloseSearchAsync();
@@ -913,11 +899,11 @@ public partial class MainWindow : Window
             : _cache?.Book is FolderBook;
         if (isFolder)
         {
-            await BrowseFolderAsync(location, select: null, force: true, focus: true);
+            await BrowseFolderAsync(location, select: null, focus: true);
             return;
         }
         var archive = BookOpener.SplitArchivePath(location)?.Archive ?? location;
-        if (Path.GetDirectoryName(archive) is { } folder) await BrowseFolderAsync(folder, select: archive, force: true, focus: true);
+        if (Path.GetDirectoryName(archive) is { } folder) await BrowseFolderAsync(folder, select: archive, focus: true);
     }
 
     /// <summary>Asks for the pictures on screen and of the screen after it, once the layout has settled.</summary>
@@ -1050,16 +1036,24 @@ public partial class MainWindow : Window
     private async Task BackToShelfAsync()
     {
         if (_cache is null) return;
+        // A folder of images goes back to its own thumbnails, with the image on screen selected.
+        if (_cache.Book is FolderBook folderBook)
+        {
+            var page = _spread.First < folderBook.Pages.Count ? Path.Combine(folderBook.Path, folderBook.Pages[_spread.First].Name) : null;
+            EndSearch();
+            await BrowseFolderAsync(folderBook.Path, select: page, focus: true);
+            return;
+        }
         var book = _cache.Book is ArchiveBook archive ? archive.Path : _cache.Book.Location;
         // A book found by a search goes back to that search, with the book selected.
         if (_search is { } search && FolderIndex.IsSameOrUnder(book, search.Root))
         {
-            await BrowseFolderAsync(search.Root, select: book, force: true, focus: true, search);
+            await BrowseFolderAsync(search.Root, select: book, focus: true, search);
             return;
         }
         EndSearch();
-        if (Path.GetDirectoryName(book.TrimEnd('\\')) is { } folder) await BrowseFolderAsync(folder, select: book, force: true, focus: true);
-        else await BrowseFolderAsync(book, select: null, force: true, focus: true);  // a drive root: its own subfolders
+        if (Path.GetDirectoryName(book.TrimEnd('\\')) is { } folder) await BrowseFolderAsync(folder, select: book, focus: true);
+        else await BrowseFolderAsync(book, select: null, focus: true);  // a drive root: its own subfolders
     }
 
     private async void Thumbs_PreviewKeyDown(object sender, KeyEventArgs e)
@@ -1147,7 +1141,7 @@ public partial class MainWindow : Window
             // A folder without images (typed in the address bar, the last one shown) shows its thumbnails.
             if (book is FolderBook folder)
             {
-                await BrowseFolderAsync(folder.Path, select: null, force: false, focus: false);
+                await BrowseFolderAsync(folder.Path, select: null, focus: false);
                 return;
             }
             StatusText.Text = "画像がありません: " + path;
@@ -1725,13 +1719,35 @@ public partial class MainWindow : Window
     {
         if (e.Key != Key.Enter) return;
         e.Handled = true;
-        await OpenAsync(AddressBox.Text.Trim().Trim('"'));
-        Viewer.Focus();
+        await OpenOrBrowseAsync(AddressBox.Text.Trim().Trim('"'), focus: true);
+        if (_thumbnailFolder is null) Viewer.Focus();
+    }
+
+    /// <summary>
+    /// Opens a path typed, dropped or given at start: a folder shows its thumbnails (images and all),
+    /// anything else opens as a book (an image: its folder, at that image).
+    /// </summary>
+    private async Task OpenOrBrowseAsync(string path, bool focus)
+    {
+        var folder = await Task.Run(() =>
+        {
+            try
+            {
+                var full = Path.GetFullPath(path.Trim().Trim('"'));
+                return Directory.Exists(full) ? full : null;
+            }
+            catch (Exception ex) when (ex is ArgumentException or IOException or NotSupportedException or System.Security.SecurityException)
+            {
+                return null;
+            }
+        });
+        if (folder is not null) await BrowseFolderAsync(folder, select: null, focus);
+        else await OpenAsync(path);
     }
 
     private async void OnDrop(object sender, DragEventArgs e)
     {
-        if (e.Data.GetData(DataFormats.FileDrop) is string[] { Length: > 0 } files) await OpenAsync(files[0]);
+        if (e.Data.GetData(DataFormats.FileDrop) is string[] { Length: > 0 } files) await OpenOrBrowseAsync(files[0], focus: false);
     }
 
     // ---- Menus ------------------------------------------------------------------------------

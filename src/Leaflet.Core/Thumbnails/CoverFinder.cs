@@ -22,8 +22,9 @@ public sealed record CoverImage(byte[] Bytes, int PageCount);
 /// Picks the picture that stands for a folder or an archive in the thumbnail list.
 /// </summary>
 /// <remarks>
-/// An archive stands for itself (its first page). A folder with images shows its first image; a folder
-/// without them borrows the picture of its first child (folder or archive, in the tree's order) that has one.
+/// An archive stands for itself (its first page), an image file for itself. A folder with images shows its
+/// title image (<see cref="IsTitle"/>) or else its first image; a folder without them borrows the picture
+/// of its first child (folder or archive, in the tree's order) that has one.
 /// The search stops after <see cref="MaxDepth"/> levels and <see cref="MaxChildren"/> children per folder,
 /// so that a big folder tree on a network drive does not keep it busy.
 /// </remarks>
@@ -42,10 +43,15 @@ public static class CoverFinder
     {
         if (File.Exists(path))
         {
-            return FileTypes.IsArchive(path) ? new Cover(path, true, KeyOf(new FileInfo(path), isArchive: true)) : null;
+            if (FileTypes.IsArchive(path)) return new Cover(path, true, KeyOf(new FileInfo(path), isArchive: true));
+            return FileTypes.IsImage(path) ? new Cover(path, false, KeyOf(new FileInfo(path), isArchive: false)) : null;
         }
         var images = FolderListing.Images(path);
-        if (images.Count > 0) return new Cover(images[0].FullName, false, KeyOf(images[0], isArchive: false), images.Count);
+        if (images.Count > 0)
+        {
+            var cover = images.FirstOrDefault(i => IsTitle(i.Name)) ?? images[0];
+            return new Cover(cover.FullName, false, KeyOf(cover, isArchive: false), images.Count);
+        }
         if (depth <= 0) return null;
         foreach (var child in FolderListing.ChildrenOrNone(path).Take(MaxChildren))
         {
@@ -53,6 +59,13 @@ public static class CoverFinder
         }
         return null;
     }
+
+    /// <summary>
+    /// An image named "_title" (any image extension) is the picture of the folder it is in,
+    /// wherever it comes in the order of the images.
+    /// </summary>
+    public static bool IsTitle(string name) =>
+        FileTypes.IsImage(name) && string.Equals(Path.GetFileNameWithoutExtension(name), "_title", StringComparison.OrdinalIgnoreCase);
 
     /// <summary>
     /// The disk cache key of a picture. Full paths are not used, so that moving an archive or a folder elsewhere,

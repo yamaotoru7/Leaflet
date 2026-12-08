@@ -15,6 +15,18 @@ public static class FolderListing
             .ThenBy(i => i.Name, NaturalComparer.Instance)
             .ToList();
 
+    /// <summary>
+    /// What the thumbnail list shows of a folder: its title image ("_title", the folder's picture) first,
+    /// then its subfolders (without system folders) in natural order, then its archives and images together
+    /// in natural order, as Explorer puts folders before files. Throws when the folder cannot be read.
+    /// </summary>
+    public static List<FileSystemInfo> Entries(string folder) =>
+        new DirectoryInfo(folder).EnumerateFileSystemInfos()
+            .Where(i => i is DirectoryInfo d ? !d.Attributes.HasFlag(FileAttributes.System) : FileTypes.IsArchive(i.Name) || FileTypes.IsImage(i.Name))
+            .OrderBy(i => i is DirectoryInfo ? 1 : Thumbnails.CoverFinder.IsTitle(i.Name) ? 0 : 2)
+            .ThenBy(i => i.Name, NaturalComparer.Instance)
+            .ToList();
+
     /// <summary>Like <see cref="Children"/>, but an unreadable folder has none.</summary>
     public static List<FileSystemInfo> ChildrenOrNone(string folder)
     {

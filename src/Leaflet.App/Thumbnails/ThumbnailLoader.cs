@@ -127,7 +127,8 @@ public sealed class ThumbnailLoader(Dispatcher dispatcher, ThumbnailStore? store
         {
             try
             {
-                return (Decode(jpeg), count);
+                // A folder's images are counted afresh (the same picture is kept for an image file shown by itself).
+                return (Decode(jpeg), cover.PageCount ?? count);
             }
             catch (Exception)
             {

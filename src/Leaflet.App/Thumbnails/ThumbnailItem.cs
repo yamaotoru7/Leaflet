@@ -3,11 +3,12 @@ using System.IO;
 using System.Runtime.CompilerServices;
 using System.Windows.Media;
 using Leaflet.App.Tree;
+using Leaflet.Core.Books;
 using Leaflet.Core.Search;
 
 namespace Leaflet.App.Thumbnails;
 
-/// <summary>One folder or archive in the thumbnail list (and in the file list while the thumbnails are shown).</summary>
+/// <summary>One folder, archive or image in the thumbnail list (and in the file list while the thumbnails are shown).</summary>
 public sealed class ThumbnailItem : INotifyPropertyChanged, Files.IFileItem
 {
     private bool _isRenaming;
@@ -20,30 +21,32 @@ public sealed class ThumbnailItem : INotifyPropertyChanged, Files.IFileItem
     /// <param name="lastPage">The first page of the spread the book was left at, if it was read.</param>
     /// <param name="hasBookmark">The book has a bookmark.</param>
     public ThumbnailItem(FileSystemInfo info, int? lastPage, bool hasBookmark)
-        : this(info.FullName, isArchive: info is FileInfo, info.LastWriteTimeUtc, (info as FileInfo)?.Length, lastPage, hasBookmark)
+        : this(info.FullName, isFolder: info is DirectoryInfo, info.LastWriteTimeUtc, (info as FileInfo)?.Length, lastPage, hasBookmark)
     {
     }
 
     /// <summary>A folder or archive found by a search (from the folder index, without reading the disk again).</summary>
     public ThumbnailItem(IndexEntry entry, int? lastPage, bool hasBookmark)
-        : this(entry.Path, isArchive: !entry.IsFolder, new DateTime(entry.LastWriteTicksUtc, DateTimeKind.Utc),
+        : this(entry.Path, isFolder: entry.IsFolder, new DateTime(entry.LastWriteTicksUtc, DateTimeKind.Utc),
             entry.IsFolder ? null : entry.Length, lastPage, hasBookmark)
     {
     }
 
-    private ThumbnailItem(string path, bool isArchive, DateTime lastWriteUtc, long? length, int? lastPage, bool hasBookmark)
+    private ThumbnailItem(string path, bool isFolder, DateTime lastWriteUtc, long? length, int? lastPage, bool hasBookmark)
     {
         Path = path;
         Name = System.IO.Path.GetFileName(path);
-        IsArchive = isArchive;
+        IsFolderItem = isFolder;
+        IsImage = !isFolder && FileTypes.IsImage(path);
+        IsArchive = !isFolder && !IsImage;
         LastPage = lastPage;
         HasBookmark = hasBookmark;
         var extension = System.IO.Path.GetExtension(path);
-        KindIcon = IsArchive ? ShellInfo.TypeIcon(folder: false, extension) : ShellInfo.TypeIcon(folder: true);
+        KindIcon = isFolder ? ShellInfo.TypeIcon(folder: true) : ShellInfo.TypeIcon(folder: false, extension);
         // A changed archive (or a folder whose contents changed) gets a new picture.
         Key = $"{Path}|{lastWriteUtc.Ticks}|{length}";
         SizeText = length is { } bytes ? $"{(bytes + 1023) / 1024:N0} KB" : "";
-        TypeText = IsArchive ? extension.TrimStart('.').ToUpperInvariant() + " ファイル" : "ファイル フォルダー";
+        TypeText = !isFolder ? extension.TrimStart('.').ToUpperInvariant() + " ファイル" : "ファイル フォルダー";
         DateText = lastWriteUtc.ToLocalTime().ToString("yyyy/MM/dd HH:mm");
     }
 
@@ -55,7 +58,10 @@ public sealed class ThumbnailItem : INotifyPropertyChanged, Files.IFileItem
 
     public bool IsArchive { get; }
 
-    public bool IsFolderItem => !IsArchive;
+    /// <summary>An image file of the folder shown: opens the folder as a book at this image.</summary>
+    public bool IsImage { get; }
+
+    public bool IsFolderItem { get; }
 
     public bool IsRenaming
     {
