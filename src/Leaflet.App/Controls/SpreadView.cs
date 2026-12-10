@@ -1,13 +1,17 @@
 using System.Globalization;
 using System.Windows;
+using System.Windows.Input;
 using System.Windows.Media;
 using Leaflet.App.Imaging;
 using Leaflet.Core.Viewing;
 
 namespace Leaflet.App.Controls;
 
-/// <summary>Draws one spread (one or two pages) on a black background.</summary>
-public sealed class SpreadView : FrameworkElement
+/// <summary>
+/// Draws one spread (one or two pages) on a black background, and the rectangle selected on it with the left
+/// button (to copy, save or make the title; see the partial file SpreadView.Selection.cs).
+/// </summary>
+public sealed partial class SpreadView : FrameworkElement
 {
     /// <summary>Size used to lay out a page that failed to load: a portrait page.</summary>
     private static readonly (double Width, double Height) FailedPageSize = (1000, 1414);
@@ -19,6 +23,7 @@ public sealed class SpreadView : FrameworkElement
     {
         Focusable = true;
         FocusVisualStyle = null;
+        ClipToBounds = true;  // the pages zoomed in go past the edges
         RenderOptions.SetBitmapScalingMode(this, BitmapScalingMode.HighQuality);
     }
 
@@ -28,6 +33,8 @@ public sealed class SpreadView : FrameworkElement
         get => _pages;
         set
         {
+            // Other pages (a page turned) or the same pages placed otherwise: the selection was on what is gone.
+            if (!value.Select(p => p.Index).SequenceEqual(_pages.Select(p => p.Index))) ClearSelection();
             _pages = value;
             InvalidateVisual();
         }
@@ -38,6 +45,7 @@ public sealed class SpreadView : FrameworkElement
         get => _options;
         set
         {
+            if (value != _options) ClearSelection();
             _options = value;
             InvalidateVisual();
         }
@@ -64,12 +72,16 @@ public sealed class SpreadView : FrameworkElement
         if (_pages.Count == 0)
         {
             Scales = [];
+            _placements = [];
             return;
         }
 
         var dpi = VisualTreeHelper.GetDpi(this);
         var sizes = _pages.Select(p => p.Bitmap is null ? FailedPageSize : (p.PixelWidth, p.PixelHeight)).ToList();
-        var placements = SpreadLayout.Compute(sizes, ActualWidth * dpi.DpiScaleX, ActualHeight * dpi.DpiScaleY, _options);
+        var placements = Zoomed(SpreadLayout.Compute(sizes, ActualWidth * dpi.DpiScaleX, ActualHeight * dpi.DpiScaleY, _options),
+            ActualWidth * dpi.DpiScaleX, ActualHeight * dpi.DpiScaleY);
+        _placements = placements;
+        _dpi = dpi;
 
         var scales = new double[_pages.Count];
         foreach (var p in placements)
@@ -87,6 +99,7 @@ public sealed class SpreadView : FrameworkElement
             }
         }
         Scales = scales;
+        DrawSelection(dc);
         Rendered?.Invoke(this, EventArgs.Empty);
     }
 

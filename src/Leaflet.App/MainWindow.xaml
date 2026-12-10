@@ -243,7 +243,7 @@
             <ListBox x:Name="Thumbs" Grid.Row="1" Visibility="Collapsed"
                      Background="Black" BorderThickness="0" Padding="4" SelectionMode="Extended"
                      ScrollViewer.HorizontalScrollBarVisibility="Disabled"
-                     VirtualizingPanel.IsVirtualizing="False"
+                     ScrollViewer.CanContentScroll="True"
                      ScrollViewer.ScrollChanged="Thumbs_ScrollChanged" SizeChanged="Thumbs_SizeChanged"
                      PreviewKeyDown="Thumbs_PreviewKeyDown" PreviewMouseWheel="Thumbs_PreviewMouseWheel"
                      SelectionChanged="Thumbs_SelectionChanged"
@@ -264,7 +264,8 @@
                 </ListBox.Resources>
                 <ListBox.ItemsPanel>
                     <ItemsPanelTemplate>
-                        <WrapPanel />
+                        <!-- Makes only the items near the screen: a folder of thousands shows at once. -->
+                        <controls:VirtualizingWrapPanel />
                     </ItemsPanelTemplate>
                 </ListBox.ItemsPanel>
                 <ListBox.ItemContainerStyle>

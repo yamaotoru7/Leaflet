@@ -5,6 +5,7 @@ using System.Windows.Input;
 using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Threading;
+using Leaflet.App.Controls;
 using Leaflet.App.Imaging;
 using Leaflet.App.Thumbnails;
 using Leaflet.App.Tree;
@@ -147,6 +148,7 @@ public partial class MainWindow : Window
         PreviewMouseDown += OnPreviewMouseDown;
         Drop += OnDrop;
         Viewer.Rendered += (_, _) => UpdateTitle();
+        Viewer.SelectionChanged += Viewer_SelectionChanged;
         Closed += (_, _) => _cache?.Dispose();
         SourceInitialized += (_, _) => HwndSource.FromHwnd(new WindowInteropHelper(this).Handle)?.AddHook(WndProc);
         // A drive can come or go while the window is not looking (e.g. a network drive mapped elsewhere).
@@ -923,27 +925,28 @@ public partial class MainWindow : Window
         Dispatcher.BeginInvoke(DispatcherPriority.Background, () =>
         {
             _thumbnailRequestQueued = false;
-            if (_thumbnailFolder is null || Thumbs.ItemsSource is not List<ThumbnailItem> items
+            if (_thumbnailFolder is null || Thumbs.ItemsSource is not List<ThumbnailItem>
                 || FindChild<ScrollViewer>(Thumbs) is not { } scroller)
             {
                 return;
             }
             var screen = new Rect(0, 0, scroller.ViewportWidth, scroller.ViewportHeight);
             var next = new Rect(0, 0, scroller.ViewportWidth, scroller.ViewportHeight * 2);
-            var onScreen = new List<ThumbnailItem>();
-            var after = new List<ThumbnailItem>();
-            foreach (var item in items)
+            var onScreen = new List<(Rect Bounds, ThumbnailItem Item)>();
+            var after = new List<(Rect Bounds, ThumbnailItem Item)>();
+            // Only the items near the screen have containers (VirtualizingWrapPanel).
+            if (FindChild<VirtualizingWrapPanel>(Thumbs) is not { } panel) return;
+            foreach (var container in panel.Children.OfType<ListBoxItem>())
             {
-                if (item.IsLoaded || Thumbs.ItemContainerGenerator.ContainerFromItem(item) is not ListBoxItem container
-                    || !container.IsVisible)
-                {
-                    continue;
-                }
+                if (container.DataContext is not ThumbnailItem { IsLoaded: false } item || !container.IsVisible) continue;
                 var bounds = container.TransformToAncestor(scroller).TransformBounds(new Rect(container.RenderSize));
-                if (bounds.IntersectsWith(screen)) onScreen.Add(item);
-                else if (bounds.IntersectsWith(next)) after.Add(item);
+                if (bounds.IntersectsWith(screen)) onScreen.Add((bounds, item));
+                else if (bounds.IntersectsWith(next)) after.Add((bounds, item));
             }
-            _thumbnails.Want(onScreen.Concat(after));
+            // From the top left, as they are read.
+            static IEnumerable<ThumbnailItem> InOrder(List<(Rect Bounds, ThumbnailItem Item)> list) =>
+                list.OrderBy(e => e.Bounds.Y).ThenBy(e => e.Bounds.X).Select(e => e.Item);
+            _thumbnails.Want(InOrder(onScreen).Concat(InOrder(after)));
         });
     }
 
@@ -1385,6 +1388,23 @@ public partial class MainWindow : Window
         // An open menu uses the arrow keys and Enter itself.
         if (Keyboard.FocusedElement is MenuItem || MainMenu.IsKeyboardFocusWithin) return;
 
+        // The selection on the image: Esc ends it (before Esc closes the book), Ctrl+C and Ctrl+S copy and save it.
+        if (Viewer.HasSelection && Viewer.IsKeyboardFocused)
+        {
+            if (key == Key.Escape && Keyboard.Modifiers == ModifierKeys.None)
+            {
+                e.Handled = true;
+                Viewer.ClearSelection();
+                return;
+            }
+            if (key is Key.C or Key.S && Keyboard.Modifiers == ModifierKeys.Control)
+            {
+                e.Handled = true;
+                await (key == Key.C ? CopySelectionAsync() : SaveSelectionAsync());
+                return;
+            }
+        }
+
         // A name edited in place (F2) keeps the keys for typing: Enter keeps the name, Esc puts it back.
         if (Keyboard.FocusedElement is TextBox { Tag: "rename" } renameBox)
         {
@@ -1468,13 +1488,13 @@ public partial class MainWindow : Window
             if (IsSearchShown && _search is { } search)
             {
                 // The folders are read again for the search too.
-                _thumbnails.ForgetMissing();
+                _thumbnails.ForgetUncertain();
                 await WalkAsync(search.Root);
                 await UpdateSearchResultsAsync(always: true);
             }
             else if (_thumbnailFolder is { } shown)
             {
-                _thumbnails.ForgetMissing();
+                _thumbnails.ForgetUncertain();
                 await ShowThumbnailsAsync(shown, (Thumbs.SelectedItem as ThumbnailItem)?.Path, Thumbs.IsKeyboardFocusWithin);
             }
             return;
@@ -1885,6 +1905,7 @@ public partial class MainWindow : Window
     {
         var menu = Viewer.ContextMenu;
         FillImageMenu(menu.Items);
+        AddSelectionItems(menu.Items);
         menu.Items.Add(new Separator());
         menu.Items.Add(Item(_isFullScreen ? "全画面表示を終了" : "全画面表示", _isFullScreen, ToggleFullScreen, "Enter"));
     }

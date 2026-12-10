@@ -14,6 +14,8 @@ namespace Leaflet.App.Thumbnails;
 /// before and not started yet is dropped. Only <see cref="Workers"/> pictures are made at once, so a network
 /// drive is not flooded and the pages of an open book still come first. Finished pictures are kept in memory
 /// (the most recent <see cref="MemoryLimit"/>), including the items that have none, so they are not tried again.
+/// A folder's picture is kept by the folder's own time, which does not change when a book inside it is written to
+/// (a title set in an archive): <see cref="ForgetAround"/> drops it then, and F5 (<see cref="ForgetUncertain"/>).
 /// Pictures are also kept on disk (<see cref="ThumbnailStore"/>) as small JPEGs, by a key that does not depend on
 /// where the book is, so a folder seen before shows at once even after the app restarts or the books move.
 /// </remarks>
@@ -60,12 +62,23 @@ public sealed class ThumbnailLoader(Dispatcher dispatcher, ThumbnailStore? store
         lock (_lock) _wanted = [];
     }
 
-    /// <summary>Forgets the items that had no picture, so they are tried again (F5).</summary>
-    public void ForgetMissing()
+    /// <summary>
+    /// Forgets the items that had no picture and the folders' pictures, so they are made again (F5): a folder's
+    /// picture comes from a book inside it, which may have changed without the folder changing.
+    /// </summary>
+    public void ForgetUncertain() => Forget(e => e.Image is null || e.IsFolder);
+
+    /// <summary>
+    /// Forgets the pictures of <paramref name="changed"/> and of the folders above it, which may show its picture
+    /// (after its title was set).
+    /// </summary>
+    public void ForgetAround(string changed) => Forget(e => Leaflet.Core.Search.FolderIndex.IsSameOrUnder(changed, e.Path));
+
+    private void Forget(Func<Entry, bool> which)
     {
         lock (_lock)
         {
-            foreach (var node in _cache.Values.Where(n => n.Value.Image is null).ToList())
+            foreach (var node in _cache.Values.Where(n => which(n.Value)).ToList())
             {
                 _recent.Remove(node);
                 _cache.Remove(node.Value.Key);
@@ -114,7 +127,7 @@ public sealed class ThumbnailLoader(Dispatcher dispatcher, ThumbnailStore? store
             {
                 _running--;
                 item.State = ThumbnailState.Done;
-                Remember(new Entry(item.Key, image, pageCount));
+                Remember(new Entry(item.Key, item.Path, item.IsFolderItem, image, pageCount));
             }
             dispatcher.BeginInvoke(() => item.SetResult(image, pageCount));
             Pump();
@@ -163,7 +176,7 @@ public sealed class ThumbnailLoader(Dispatcher dispatcher, ThumbnailStore? store
         return stream.ToArray();
     }
 
-    private sealed record Entry(string Key, BitmapSource? Image, int? PageCount);
+    private sealed record Entry(string Key, string Path, bool IsFolder, BitmapSource? Image, int? PageCount);
 
     /// <summary>
     /// Decodes with WIC at thumbnail size. JPEG decoders scale while decoding, which is much faster.

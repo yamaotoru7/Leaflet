@@ -854,7 +854,7 @@ public partial class MainWindow
                 {
                     var book = _cache.Book;
                     menu.Items.Add(new Separator());
-                    var writable = book is FolderBook || (book is ArchiveBook && ZipTitle.CanWrite(book.Path));
+                    var writable = CanTakeTitle(book);
                     menu.Items.Add(Enabled(Item(writable ? "タイトルに設定(_L)" : "タイトルに設定（ZIP の書庫だけ）", false,
                         () => _ = SetPageAsTitleAsync(titlePage)), writable));
                 }
@@ -949,6 +949,8 @@ public partial class MainWindow
             StatusText.Text = "タイトルを書き出せませんでした: " + ex.Message;
             return;
         }
+        // The folders above it may show its picture: made again when seen (their own time has not changed).
+        _thumbnails.ForgetAround(folder);
         // The folder watcher lists it again too; this shows it at once, with the new title selected.
         if (_thumbnailFolder is { } shown && !IsSearchShown && AppSettings.SameLocation(shown, folder))
         {
@@ -1069,9 +1071,6 @@ public partial class MainWindow
     {
         if (_cache is not { } cache) return;
         var book = cache.Book;
-        var location = book.Location;
-        var extension = Path.GetExtension(page.Entry.Name);
-        var shown = _spread.First < book.Pages.Count ? book.Pages[_spread.First].Name : null;
         StatusText.Text = "タイトルにしています: " + page.Name;
         byte[] bytes;
         try
@@ -1083,6 +1082,23 @@ public partial class MainWindow
             StatusText.Text = "ページを読めませんでした: " + ex.Message;
             return;
         }
+        await SetTitleAsync(Path.GetExtension(page.Entry.Name), bytes, page.Name);
+    }
+
+    /// <summary>The open book can take a title image: a folder, or a ZIP archive that can be written to.</summary>
+    private static bool CanTakeTitle(IBook book) => book is FolderBook || (book is ArchiveBook && ZipTitle.CanWrite(book.Path));
+
+    /// <summary>
+    /// Makes this picture the open book's title image (as <see cref="SetPageAsTitleAsync"/> does with a page), and
+    /// opens the book again at the page shown. <paramref name="label"/> names the picture in the status bar.
+    /// </summary>
+    private async Task SetTitleAsync(string extension, byte[] bytes, string label)
+    {
+        if (_cache is not { } cache) return;
+        var book = cache.Book;
+        var location = book.Location;
+        var shown = _spread.First < book.Pages.Count ? book.Pages[_spread.First].Name : null;
+        StatusText.Text = "タイトルにしています: " + label;
 
         string? error = null;
         string written;
@@ -1131,9 +1147,11 @@ public partial class MainWindow
                 error = "タイトルを書き込めませんでした: " + ex.Message;
             }
         }
+        // The folders above the book may show its picture: made again when seen (their own time has not changed).
+        if (error is null) _thumbnails.ForgetAround(book.Path);
         // Opened again: the title is the first page now, the page shown stays shown.
         await OpenAsync(location, revealInTree: false, pageName: shown);
-        StatusText.Text = error ?? $"{page.Name} を {written} にしました";
+        StatusText.Text = error ?? $"{label} を {written} にしました";
     }
 
     private static MenuItem Enabled(MenuItem item, bool enabled)
