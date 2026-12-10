@@ -57,6 +57,9 @@ public sealed class AppSettings
     /// <summary><see cref="LastLocation"/> is a folder whose thumbnails were shown, not a book being read.</summary>
     public bool LastLocationIsFolder { get; set; }
 
+    /// <summary>The folder pages were saved to last ("ファイルへ保存"), where the dialog opens next time.</summary>
+    public string? LastSaveFolder { get; set; }
+
     /// <summary>Last page of each book, most recent first.</summary>
     public List<BookPosition> Positions { get; set; } = [];
 

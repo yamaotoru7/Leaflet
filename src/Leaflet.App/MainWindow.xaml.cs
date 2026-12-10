@@ -1434,8 +1434,9 @@ public partial class MainWindow : Window
             }
             return;
         }
-        // Ctrl+C / X / V, Delete, F2 and Ctrl+Shift+N on the thumbnails, the file list showing them and the tree.
-        if (key is Key.C or Key.X or Key.V or Key.Delete or Key.F2 or Key.N)
+        // Ctrl+C / X / V, Delete, F2 and Ctrl+Shift+N on the thumbnails, the file list showing them and the tree;
+        // Ctrl+C and Ctrl+S on the pages of the file list.
+        if (key is Key.C or Key.X or Key.V or Key.Delete or Key.F2 or Key.N or Key.S)
         {
             e.Handled = true;
             if (await HandleFileKeyAsync(key)) return;

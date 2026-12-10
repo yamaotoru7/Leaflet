@@ -2,6 +2,7 @@ using System.Collections.Specialized;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Windows;
+using System.Windows.Media.Imaging;
 
 namespace Leaflet.App.Files;
 
@@ -16,10 +17,14 @@ public static class FileClipboard
     private const int DropEffectMove = 2;
     private const int DropEffectLink = 4;
 
-    /// <summary>Puts files on the clipboard. Returns an error message, or null.</summary>
-    public static string? Put(IReadOnlyList<string> paths, bool cut)
+    /// <summary>
+    /// Puts files on the clipboard, and with <paramref name="picture"/> the picture too (for programs that paste
+    /// images rather than files). Returns an error message, or null.
+    /// </summary>
+    public static string? Put(IReadOnlyList<string> paths, bool cut, BitmapSource? picture = null)
     {
         var data = Data(paths, cut ? DropEffectMove : DropEffectCopy | DropEffectLink);
+        if (picture is not null) data.SetImage(picture);
         try
         {
             Clipboard.SetDataObject(data, copy: true);

@@ -69,6 +69,12 @@ public partial class MainWindow
     {
         var modifiers = Keyboard.Modifiers;
         var inTree = FolderTree.IsKeyboardFocusWithin;
+        if (FileList.IsKeyboardFocusWithin && _thumbnailFolder is null && _cache is not null && modifiers == ModifierKeys.Control
+            && key is Key.C or Key.S && SelectedPages() is { Count: > 0 } pages)
+        {
+            await (key == Key.C ? CopyPagesAsync(pages) : SavePagesAsync(pages));
+            return true;
+        }
         if (!inTree && !Thumbs.IsKeyboardFocusWithin && !(FileList.IsKeyboardFocusWithin && _thumbnailFolder is not null)) return false;
         switch (key)
         {
@@ -833,7 +839,31 @@ public partial class MainWindow
         {
             if (_thumbnailFolder is null)
             {
-                e.Handled = true;  // the file list showing the pages of a book has no menu
+                // The file list showing the pages of a book: copy or save the pages.
+                var clickedPage = e.OriginalSource is DependencyObject row
+                    && ItemsControl.ContainerFromElement(FileList, row) is ListViewItem { DataContext: PageItem p } ? p : null;
+                var pages = MenuPages(clickedPage);
+                if (_cache is null || pages.Count == 0)
+                {
+                    e.Handled = true;
+                    return;
+                }
+                menu.Items.Add(Item("コピー(_C)", false, () => _ = CopyPagesAsync(pages), "Ctrl+C"));
+                menu.Items.Add(Item("ファイルへ保存(_S)...", false, () => _ = SavePagesAsync(pages), "Ctrl+S"));
+                if (pages is [var titlePage] && !(titlePage.Index == 0 && IsBookTitle(_cache.Book, titlePage.Entry)))
+                {
+                    var book = _cache.Book;
+                    menu.Items.Add(new Separator());
+                    var writable = book is FolderBook || (book is ArchiveBook && ZipTitle.CanWrite(book.Path));
+                    menu.Items.Add(Enabled(Item(writable ? "タイトルに設定(_L)" : "タイトルに設定（ZIP の書庫だけ）", false,
+                        () => _ = SetPageAsTitleAsync(titlePage)), writable));
+                }
+                if (_cache.Book is FolderBook folderBook)
+                {
+                    var first = Path.Combine(folderBook.Path, pages[0].Entry.Name);
+                    menu.Items.Add(new Separator());
+                    menu.Items.Add(Item("エクスプローラーで表示(_E)", false, () => ShowInExplorer(first, select: true)));
+                }
                 return;
             }
             var onItem = e.OriginalSource is DependencyObject clicked && ItemsControl.ContainerFromElement((ItemsControl)sender, clicked) is not null;
@@ -925,6 +955,185 @@ public partial class MainWindow
             await ShowThumbnailsAsync(shown, written, Thumbs.IsKeyboardFocusWithin);
         }
         StatusText.Text = $"{item.Name} を {Path.GetFileName(written)} にしました";
+    }
+
+    // ---- Pages of the book: copy and save -----------------------------------------------
+
+    /// <summary>The pages selected in the file list, in page order.</summary>
+    private List<PageItem> SelectedPages() => FileList.SelectedItems.OfType<PageItem>().OrderBy(p => p.Index).ToList();
+
+    /// <summary>
+    /// The pages the right-click menu acts on: the page clicked, unless pages were chosen by hand and it is one of
+    /// them. The selection that only follows the spread on screen (two pages) does not count as chosen.
+    /// </summary>
+    private List<PageItem> MenuPages(PageItem? clicked)
+    {
+        var selected = SelectedPages();
+        if (clicked is null) return selected;
+        var chosen = selected.Count > 1 && selected.Contains(clicked) && !selected.All(p => p.IsShown);
+        return chosen ? selected : [clicked];
+    }
+
+    /// <summary>
+    /// Copies pages to the clipboard as files, to paste in Explorer (and a single page as a picture too, to
+    /// paste in a paint program). The pages of an archive are written to a temporary folder first.
+    /// </summary>
+    private async Task CopyPagesAsync(IReadOnlyList<PageItem> pages)
+    {
+        if (_cache is not { } cache) return;
+        var book = cache.Book;
+        var indices = pages.Select(p => p.Index).ToList();
+        StatusText.Text = "コピーしています…";
+        List<string> files;
+        try
+        {
+            files = PageExport.OwnFiles(book, indices) ?? await Task.Run(() =>
+                PageExport.Write(book, indices, PageExport.NewCopyFolder(Path.Combine(Path.GetTempPath(), "Leaflet", "Copied"))));
+        }
+        catch (Exception ex)
+        {
+            StatusText.Text = "コピーできませんでした: " + ex.Message;
+            return;
+        }
+        var picture = indices is [var only] ? (await cache.Get(only)).Bitmap : null;
+        var error = FileClipboard.Put(files, cut: false, picture);
+        StatusText.Text = error ?? (pages.Count == 1 ? pages[0].Name : $"{pages.Count} ページ") + " をコピーしました";
+    }
+
+    /// <summary>Saves pages as files: one page to a file named in the dialog, several to a folder chosen.</summary>
+    private async Task SavePagesAsync(IReadOnlyList<PageItem> pages)
+    {
+        if (_cache is not { } cache) return;
+        var book = cache.Book;
+        var indices = pages.Select(p => p.Index).ToList();
+        var start = _settings.LastSaveFolder is { } last && Directory.Exists(last)
+            ? last
+            : Environment.GetFolderPath(Environment.SpecialFolder.MyPictures);
+        string folder;
+        string? fileName = null;
+        if (pages is [var page])
+        {
+            var extension = Path.GetExtension(page.Name);
+            var dialog = new Microsoft.Win32.SaveFileDialog
+            {
+                Title = "ファイルへ保存",
+                FileName = page.Name,
+                InitialDirectory = start,
+                DefaultExt = extension,
+                Filter = $"{extension.TrimStart('.').ToUpperInvariant()} ファイル|*{extension}|すべてのファイル|*.*",
+            };
+            if (dialog.ShowDialog(this) != true) return;
+            folder = Path.GetDirectoryName(dialog.FileName)!;
+            fileName = dialog.FileName;
+        }
+        else
+        {
+            var dialog = new Microsoft.Win32.OpenFolderDialog { Title = $"{pages.Count} ページを保存するフォルダー", InitialDirectory = start };
+            if (dialog.ShowDialog(this) != true) return;
+            folder = dialog.FolderName;
+            var names = PageExport.FileNames(indices.Select(i => book.Pages[i]));
+            var existing = names.Where(n => File.Exists(Path.Combine(folder, n))).ToList();
+            if (existing.Count > 0
+                && MessageBox.Show(this, $"{existing.Count} 個のファイルが同じ名前で既にあります（{existing[0]} など）。置き換えますか？",
+                    "ファイルへ保存", MessageBoxButton.OKCancel, MessageBoxImage.Warning) != MessageBoxResult.OK) return;
+        }
+        _settings.LastSaveFolder = folder;
+        StatusText.Text = "保存しています…";
+        try
+        {
+            await Task.Run(() =>
+            {
+                if (fileName is not null) File.WriteAllBytes(fileName, book.ReadPage(indices[0]));
+                else PageExport.Write(book, indices, folder);
+            });
+        }
+        catch (Exception ex)
+        {
+            StatusText.Text = "保存できませんでした: " + ex.Message;
+            return;
+        }
+        StatusText.Text = fileName is not null
+            ? $"{Path.GetFileName(fileName)} を保存しました"
+            : $"{pages.Count} ページを {folder} に保存しました";
+    }
+
+    private static bool IsBookTitle(IBook book, PageEntry page) =>
+        book is FolderBook ? CoverFinder.IsTitle(page.Name) : ZipTitle.IsTopTitle(page.Name);
+
+    /// <summary>
+    /// The menu's "タイトルに設定": a copy of the page becomes the book's title image, its first page and its
+    /// thumbnail. In a folder it is the file "_title" (an old one goes to the recycle bin); in a ZIP archive, an
+    /// entry "_title" at the top of the archive. The book is opened again at the page shown.
+    /// </summary>
+    private async Task SetPageAsTitleAsync(PageItem page)
+    {
+        if (_cache is not { } cache) return;
+        var book = cache.Book;
+        var location = book.Location;
+        var extension = Path.GetExtension(page.Entry.Name);
+        var shown = _spread.First < book.Pages.Count ? book.Pages[_spread.First].Name : null;
+        StatusText.Text = "タイトルにしています: " + page.Name;
+        byte[] bytes;
+        try
+        {
+            bytes = await Task.Run(() => book.ReadPage(page.Index));
+        }
+        catch (Exception ex)
+        {
+            StatusText.Text = "ページを読めませんでした: " + ex.Message;
+            return;
+        }
+
+        string? error = null;
+        string written;
+        if (book is FolderBook folderBook)
+        {
+            var old = await Task.Run(() => TitleImage.Existing(folderBook.Path));
+            if (old.Count > 0)
+            {
+                try
+                {
+                    await ShellFileOperation.DeleteAsync(OwnerHandle, old, recycle: true, confirm: false);  // asked for by the menu
+                }
+                catch (Exception ex)
+                {
+                    StatusText.Text = "前のタイトルを削除できませんでした: " + ex.Message;
+                    return;
+                }
+                if (await Task.Run(() => old.Any(File.Exists)))
+                {
+                    StatusText.Text = "前のタイトルが残っているので、置き換えませんでした";
+                    return;
+                }
+            }
+            try
+            {
+                written = Path.GetFileName(await Task.Run(() => TitleImage.Write(folderBook.Path, extension, bytes)));
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                StatusText.Text = "タイトルを書き出せませんでした: " + ex.Message;
+                return;
+            }
+        }
+        else
+        {
+            // The archive is closed while it is written, and opened again after.
+            _cache = null;
+            await cache.CloseAsync();
+            try
+            {
+                written = await Task.Run(() => ZipTitle.Write(book.Path, extension, bytes));
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException or InvalidDataException)
+            {
+                written = "";
+                error = "タイトルを書き込めませんでした: " + ex.Message;
+            }
+        }
+        // Opened again: the title is the first page now, the page shown stays shown.
+        await OpenAsync(location, revealInTree: false, pageName: shown);
+        StatusText.Text = error ?? $"{page.Name} を {written} にしました";
     }
 
     private static MenuItem Enabled(MenuItem item, bool enabled)

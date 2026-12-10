@@ -58,18 +58,24 @@ public sealed class PageCache : IDisposable
     }
 
     /// <summary>Closes the book once the loads in progress have finished.</summary>
-    public void Dispose()
+    public void Dispose() => CloseAsync();
+
+    /// <summary>Closes the book once the loads in progress have finished; the task ends when it is closed.</summary>
+    public Task CloseAsync()
     {
         Task[] pending;
         lock (_pages)
         {
-            if (_disposed) return;
+            if (_closed is not null) return _closed;
             _disposed = true;
             pending = [.. _pages.Values];
             _pages.Clear();
+            _closed = Task.WhenAll(pending).ContinueWith(_ => _book.Dispose(), TaskScheduler.Default);
+            return _closed;
         }
-        Task.WhenAll(pending).ContinueWith(_ => _book.Dispose(), TaskScheduler.Default);
     }
+
+    private Task? _closed;
 
     private async Task<PageImage> Load(int index)
     {

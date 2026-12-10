@@ -45,7 +45,8 @@ public sealed class ArchiveBook : IBook
                 .Where(e => !e.IsDirectory && e.Key is not null && FileTypes.IsImage(e.Key))
                 .Where(e => NormalizeName(e.Key!).StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
                 .Select(e => (Entry: e, Name: NormalizeName(e.Key!)))
-                .OrderBy(x => x.Name, PathComparer.Instance)
+                .OrderBy(x => ZipTitle.IsTopTitle(x.Name) ? 0 : 1)  // the title image is the first page
+                .ThenBy(x => x.Name, PathComparer.Instance)
                 .Select(x => x.Entry)
                 .ToList();
             Pages = _entries
@@ -106,7 +107,9 @@ public sealed class ArchiveBook : IBook
         var images = archive.Entries
             .Where(e => !e.IsDirectory && e.Key is not null && FileTypes.IsImage(e.Key))
             .ToList();
-        var first = images.MinBy(e => NormalizeName(e.Key!), PathComparer.Instance);
+        var first = images.OrderBy(e => ZipTitle.IsTopTitle(NormalizeName(e.Key!)) ? 0 : 1)
+            .ThenBy(e => NormalizeName(e.Key!), PathComparer.Instance)
+            .FirstOrDefault();
         if (first is null) return null;
         var name = NormalizeName(first.Key!);
         if (!archive.IsSolid) return (name, ReadAll(first.OpenEntryStream(), first.Size), images.Count);
