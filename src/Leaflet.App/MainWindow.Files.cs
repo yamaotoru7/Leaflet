@@ -589,6 +589,7 @@ public partial class MainWindow
         if (paths.Count == 0) return;
         _droppedHere = false;
         BeginDragOut(paths);
+        _draggingOut = true;
         try
         {
             // To Explorer, the desktop, another app, or a folder in Leaflet (FileDrop_Drop).
@@ -596,6 +597,7 @@ public partial class MainWindow
         }
         finally
         {
+            _draggingOut = false;
             SetDropTarget(null);
             EndDragOut(paths);
         }
@@ -608,6 +610,9 @@ public partial class MainWindow
 
     private ShellChangeListener? _shellChanges;
     private DispatcherTimer? _dragOutTimer;
+
+    /// <summary>A drag from Leaflet's own tree or lists is going on.</summary>
+    private bool _draggingOut;
 
     /// <summary>The drag ended in Leaflet, which moves the files itself (TransferAsync).</summary>
     private bool _droppedHere;
@@ -758,8 +763,11 @@ public partial class MainWindow
         Dispatcher.BeginInvoke(async () => await TransferAsync(sources, folder, action));
     }
 
-    private static FileAction DropActionOf(DragEventArgs e, string[] sources, string folder)
+    private FileAction DropActionOf(DragEventArgs e, string[] sources, string folder)
     {
+        // Dragged from Leaflet back into the folder the files are in: nothing, even with Ctrl. A Ctrl+click that
+        // moves a little starts a drag, and the copies ("… - コピー") it would make are never what was meant.
+        if (_draggingOut && sources.All(s => FileRules.IsIn(s, folder))) return FileAction.None;
         var ctrl = e.KeyStates.HasFlag(DragDropKeyStates.ControlKey);
         var shift = e.KeyStates.HasFlag(DragDropKeyStates.ShiftKey);
         var action = FileRules.DropAction(sources, folder, ctrl, shift);
