@@ -100,10 +100,22 @@ public sealed class PageCache : IDisposable
         }
     }
 
-    /// <summary>Decodes with WIC, the codecs installed in Windows.</summary>
+    /// <summary>Decodes with WIC, the codecs installed in Windows. A JPEG whose Exif WIC refuses is decoded again without it.</summary>
     private static BitmapSource Decode(byte[] bytes)
     {
         if (bytes.Length == 0) throw new InvalidDataException("空のファイルです。");
+        try
+        {
+            return DecodeAsIs(bytes);
+        }
+        catch (Exception) when (JpegExif.Strip(bytes) is { } stripped)
+        {
+            return DecodeAsIs(stripped);
+        }
+    }
+
+    private static BitmapSource DecodeAsIs(byte[] bytes)
+    {
         using var stream = new MemoryStream(bytes, writable: false);
         var decoder = BitmapDecoder.Create(stream, BitmapCreateOptions.PreservePixelFormat, BitmapCacheOption.OnLoad);
         BitmapSource frame = decoder.Frames[0];

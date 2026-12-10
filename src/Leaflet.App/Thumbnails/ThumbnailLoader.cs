@@ -1,6 +1,7 @@
 using System.IO;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
+using Leaflet.Core.Books;
 using Leaflet.Core.Thumbnails;
 
 namespace Leaflet.App.Thumbnails;
@@ -164,10 +165,25 @@ public sealed class ThumbnailLoader(Dispatcher dispatcher, ThumbnailStore? store
 
     private sealed record Entry(string Key, BitmapSource? Image, int? PageCount);
 
-    /// <summary>Decodes with WIC at thumbnail size. JPEG decoders scale while decoding, which is much faster.</summary>
+    /// <summary>
+    /// Decodes with WIC at thumbnail size. JPEG decoders scale while decoding, which is much faster.
+    /// A JPEG whose Exif WIC refuses is decoded again without it.
+    /// </summary>
     private static BitmapSource Decode(byte[] bytes)
     {
         if (bytes.Length == 0) throw new InvalidDataException("空のファイルです。");
+        try
+        {
+            return DecodeAsIs(bytes);
+        }
+        catch (Exception) when (JpegExif.Strip(bytes) is { } stripped)
+        {
+            return DecodeAsIs(stripped);
+        }
+    }
+
+    private static BitmapSource DecodeAsIs(byte[] bytes)
+    {
         using var stream = new MemoryStream(bytes, writable: false);
         var frame = BitmapDecoder.Create(stream, BitmapCreateOptions.DelayCreation, BitmapCacheOption.None).Frames[0];
         var (width, height) = (frame.PixelWidth, frame.PixelHeight);

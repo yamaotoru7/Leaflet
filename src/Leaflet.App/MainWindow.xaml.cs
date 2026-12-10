@@ -39,6 +39,15 @@ public partial class MainWindow : Window
     private Spread _spread;
     private int _wheelDelta;
 
+    /// <summary>
+    /// Turning past the end (or start) of a book moves to the next (or previous) one only after the page turns
+    /// have paused this long, so a fast wheel or a held key stops at the last page instead of running into the next book.
+    /// </summary>
+    private const long BookChangePauseMs = 500;
+
+    /// <summary>When the last page turn (wheel or key) was asked for, in <see cref="Environment.TickCount64"/>.</summary>
+    private long _lastTurnRequest = long.MinValue / 2;
+
     private PageMode _mode = PageMode.Auto;
     private bool _coverSingle;
     private LayoutOptions _layout = new();
@@ -1241,6 +1250,10 @@ public partial class MainWindow : Window
     /// <param name="bookStep">At the end (or start) of the book, +1 moves on to the next book, -1 back to the previous one.</param>
     private async Task MoveAsync(Func<SpreadNavigator, Spread?> move, int bookStep = 0)
     {
+        // Every turn counts as activity, even one dropped below or made while a book is opening.
+        var now = Environment.TickCount64;
+        var paused = now - _lastTurnRequest >= BookChangePauseMs;
+        if (bookStep != 0) _lastTurnRequest = now;
         if (_cache is null || _switchingBook) return;
         var changeBook = false;
         if (Interlocked.Increment(ref _queuedMoves) > 3)
@@ -1261,7 +1274,13 @@ public partial class MainWindow : Window
             var target = move(CreateNavigator(cache));
             if (target is null)
             {
-                if (bookStep != 0 && _moveToNextBook) changeBook = true;
+                if (bookStep != 0 && _moveToNextBook && paused) changeBook = true;
+                else if (bookStep != 0 && _moveToNextBook)
+                {
+                    StatusText.Text = bookStep > 0
+                        ? "最後のページです（手を止めてからもう一度で次へ）"
+                        : "最初のページです（手を止めてからもう一度で前へ）";
+                }
                 else StatusText.Text = _spread.First == 0 ? "最初のページです" : "最後のページです";
                 return;
             }
@@ -1466,7 +1485,11 @@ public partial class MainWindow : Window
             ToggleFullScreen();
             return;
         }
-        if (key == Key.BrowserBack)
+        // Backspace with a book shown does what the back button does (not while typing in a box;
+        // the thumbnails handle their own Backspace).
+        if (key == Key.BrowserBack
+            || (key == Key.Back && Keyboard.Modifiers == ModifierKeys.None && _thumbnailFolder is null && _cache is not null
+                && Keyboard.FocusedElement is not TextBox))
         {
             e.Handled = true;
             await BackButtonAsync();
