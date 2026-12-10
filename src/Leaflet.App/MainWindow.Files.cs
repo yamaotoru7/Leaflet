@@ -850,6 +850,9 @@ public partial class MainWindow
                 }
                 menu.Items.Add(Item("コピー(_C)", false, () => _ = CopyPagesAsync(pages), "Ctrl+C"));
                 menu.Items.Add(Item("ファイルへ保存(_S)...", false, () => _ = SavePagesAsync(pages), "Ctrl+S"));
+                var deletable = CanDeletePages(_cache.Book);
+                menu.Items.Add(Enabled(Item(deletable ? "削除(_D)" : "削除（フォルダーと ZIP の書庫だけ）", false,
+                    () => _ = DeletePagesAsync(pages)), deletable));
                 if (pages is [var titlePage] && !(titlePage.Index == 0 && IsBookTitle(_cache.Book, titlePage.Entry)))
                 {
                     var book = _cache.Book;
@@ -1152,6 +1155,98 @@ public partial class MainWindow
         // Opened again: the title is the first page now, the page shown stays shown.
         await OpenAsync(location, revealInTree: false, pageName: shown);
         StatusText.Text = error ?? $"{label} を {written} にしました";
+    }
+
+    /// <summary>The pages of the open book can be deleted: a folder, or a ZIP archive that can be written to.</summary>
+    private static bool CanDeletePages(IBook book) => CanTakeTitle(book);
+
+    /// <summary>
+    /// The page list's "削除" (only from the menu, not the Delete key): in a folder the image files go to the recycle bin, as Windows asks; in a
+    /// ZIP archive, after asking, the archive is written again without them and the old one goes to the recycle bin.
+    /// The book is opened again at the page shown, or the page after the ones deleted.
+    /// </summary>
+    private async Task DeletePagesAsync(IReadOnlyList<PageItem> pages)
+    {
+        if (_cache is not { } cache || pages.Count == 0) return;
+        var book = cache.Book;
+        if (!CanDeletePages(book)) return;
+        var location = book.Location;
+        var doomed = pages.Select(p => p.Index).ToHashSet();
+        if (doomed.Count >= book.Pages.Count)
+        {
+            StatusText.Text = "すべてのページは削除できません（書庫やフォルダーごと削除してください）";
+            return;
+        }
+        // The page shown stays shown; if it goes, the first page after it that stays (or the last before it).
+        var from = Math.Min(_spread.First, book.Pages.Count - 1);
+        var stay = Enumerable.Range(from, book.Pages.Count - from).Concat(Enumerable.Range(0, from).Reverse()).First(i => !doomed.Contains(i));
+        var shown = book.Pages[stay].Name;
+        var label = pages.Count == 1 ? pages[0].Name : $"{pages.Count} ページ";
+
+        string? error = null;
+        if (book is FolderBook folderBook)
+        {
+            var paths = pages.Select(p => Path.Combine(folderBook.Path, p.Entry.Name)).ToList();
+            try
+            {
+                await ShellFileOperation.DeleteAsync(OwnerHandle, paths, recycle: true);
+            }
+            catch (Exception ex)
+            {
+                StatusText.Text = "削除できませんでした: " + ex.Message;
+                return;
+            }
+            var gone = await Task.Run(() => paths.Count(p => !File.Exists(p)));
+            if (gone == 0)
+            {
+                StatusText.Text = "削除しませんでした";
+                return;
+            }
+            label = gone == 1 && pages.Count == 1 ? pages[0].Name : $"{gone} ページ";
+        }
+        else
+        {
+            var message = $"{label} を書庫から削除します。\n\n書庫を作り直し、元の書庫はごみ箱に移します（ごみ箱から元に戻せます）。";
+            if (MessageBox.Show(this, message, "ページの削除", MessageBoxButton.OKCancel, MessageBoxImage.Warning) != MessageBoxResult.OK) return;
+            var path = book.Path;
+            var names = pages.Select(p => p.Entry.Name).ToList();
+            var temporary = Path.Combine(Path.GetDirectoryName(path)!, $".{Path.GetFileName(path)}.{Guid.NewGuid():N}.tmp");
+            StatusText.Text = "書庫を作り直しています: " + Path.GetFileName(path);
+            // The archive is closed while it is written, and opened again after.
+            _cache = null;
+            await cache.CloseAsync();
+            try
+            {
+                await Task.Run(() => ZipPages.WriteWithout(path, names, temporary));
+                await ShellFileOperation.DeleteAsync(OwnerHandle, [path], recycle: true, confirm: false);  // asked for above
+                if (await Task.Run(() => File.Exists(path))) throw new IOException("元の書庫をごみ箱に移せませんでした。");
+                await Task.Run(() => File.Move(temporary, path));
+            }
+            catch (Exception ex)
+            {
+                error = "削除できませんでした: " + ex.Message;
+            }
+            finally
+            {
+                try
+                {
+                    // Left only when something failed before the copy took the archive's place.
+                    if (File.Exists(temporary) && File.Exists(path)) File.Delete(temporary);
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    // A stray temporary file; nothing more to do.
+                }
+            }
+            if (error is not null && !File.Exists(path) && File.Exists(temporary))
+            {
+                error += $"（作り直した書庫は {temporary} にあります）";
+            }
+        }
+        // The folders above the book may show its picture: made again when seen.
+        _thumbnails.ForgetAround(book.Path);
+        await OpenAsync(location, revealInTree: false, pageName: shown);
+        StatusText.Text = error ?? $"{label} を削除しました";
     }
 
     private static MenuItem Enabled(MenuItem item, bool enabled)

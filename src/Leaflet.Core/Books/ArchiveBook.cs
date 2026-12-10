@@ -211,7 +211,7 @@ public sealed class ArchiveBook : IBook
 
     private static string NormalizeName(string key) => key.Replace('/', '\\').TrimStart('\\');
 
-    /// <summary>Sorts by folder first, then by name, each in natural order.</summary>
+    /// <summary>Sorts by folder first, then by name: folders in natural order, files in page order.</summary>
     private sealed class PathComparer : IComparer<string>
     {
         public static readonly PathComparer Instance = new();
@@ -225,7 +225,9 @@ public sealed class ArchiveBook : IBook
                 var xIsFile = i == xs.Length - 1;
                 var yIsFile = i == ys.Length - 1;
                 if (xIsFile != yIsFile) return xIsFile ? -1 : 1;  // files before subfolders
-                var c = NaturalComparer.Instance.Compare(xs[i], ys[i]);
+                var c = xIsFile && yIsFile
+                    ? PageNameComparer.Instance.Compare(xs[i], ys[i])
+                    : NaturalComparer.Instance.Compare(xs[i], ys[i]);
                 if (c != 0) return c;
             }
             return xs.Length.CompareTo(ys.Length);

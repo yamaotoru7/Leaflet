@@ -40,14 +40,14 @@ public static class FolderListing
         }
     }
 
-    /// <summary>The images directly in a folder, in natural order. An unreadable folder has none.</summary>
+    /// <summary>The images directly in a folder, in page order (<see cref="PageNameComparer"/>). An unreadable folder has none.</summary>
     public static List<FileInfo> Images(string folder)
     {
         try
         {
             return new DirectoryInfo(folder).EnumerateFiles()
                 .Where(f => FileTypes.IsImage(f.Name))
-                .OrderBy(f => f.Name, NaturalComparer.Instance)
+                .OrderBy(f => f.Name, PageNameComparer.Instance)
                 .ToList();
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)

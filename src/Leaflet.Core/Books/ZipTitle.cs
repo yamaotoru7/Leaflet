@@ -176,7 +176,7 @@ public static class ZipTitle
     /// <summary>A title image at the top of an archive (not in a folder inside it).</summary>
     public static bool IsTopTitle(string entryName) => entryName.IndexOfAny(['/', '\\']) < 0 && CoverFinder.IsTitle(entryName);
 
-    private static int? FindEnd(byte[] tail)
+    internal static int? FindEnd(byte[] tail)
     {
         for (var i = tail.Length - EndSize; i >= 0; i--)
         {

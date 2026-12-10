@@ -10,7 +10,7 @@ public sealed class FolderBook : IBook
         Pages = dir.EnumerateFiles()
             .Where(f => FileTypes.IsImage(f.Name))
             .OrderBy(f => Thumbnails.CoverFinder.IsTitle(f.Name) ? 0 : 1)  // the title image is the first page
-            .ThenBy(f => f.Name, NaturalComparer.Instance)
+            .ThenBy(f => f.Name, PageNameComparer.Instance)
             .Select(f => new PageEntry(f.Name, f.Length, f.LastWriteTime))
             .ToList();
     }

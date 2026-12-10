@@ -143,6 +143,62 @@ public sealed class BookTests : IDisposable
     }
 
     /// <summary>Writes a zip whose entries contain their own names as data.</summary>
+    [Fact]
+    public void CoverComesFirstInFoldersAndArchives()
+    {
+        var path = Path.Combine(_dir, "cover.zip");
+        WriteZip(path, Encoding.UTF8, "001.jpg", "000.jpg", "000_cover.jpg", @"a\1.jpg", @"a\Cover.png");
+        using (var book = new ArchiveBook(path))
+        {
+            Assert.Equal(["000_cover.jpg", "000.jpg", "001.jpg", @"a\Cover.png", @"a\1.jpg"], book.Pages.Select(p => p.Name));
+        }
+
+        var folder = Path.Combine(_dir, "coverfolder");
+        Directory.CreateDirectory(folder);
+        foreach (var name in new[] { "001.jpg", "000.jpg", "000_cover.jpg" }) File.WriteAllBytes(Path.Combine(folder, name), [1]);
+        using var folderBook = new FolderBook(folder);
+        Assert.Equal(["000_cover.jpg", "000.jpg", "001.jpg"], folderBook.Pages.Select(p => p.Name));
+        Assert.Equal("000_cover.jpg", FolderListing.Images(folder)[0].Name);
+    }
+
+    [Theory]
+    [InlineData(932)]
+    [InlineData(65001)]
+    public void ZipPagesLeavesOutTheEntriesNamed(int codePage)
+    {
+        var path = Path.Combine(_dir, "remove.zip");
+        WriteZip(path, Encoding.GetEncoding(codePage), "表紙.jpg", "01.jpg", @"中\02.jpg", "03.jpg", "readme.txt");
+        var output = Path.Combine(_dir, "removed.zip");
+
+        var removed = ZipPages.WriteWithout(path, ["01.jpg", @"中\02.jpg", "nothere.jpg"], output);
+
+        Assert.Equal(2, removed);
+        using var book = new ArchiveBook(output);
+        Assert.Equal(["03.jpg", "表紙.jpg"], book.Pages.Select(p => p.Name).Order(StringComparer.Ordinal));
+        for (var i = 0; i < book.Pages.Count; i++)
+        {
+            Assert.Equal(book.Pages[i].Name,Encoding.UTF8.GetString(book.ReadPage(i)));
+        }
+        using var zip = ZipFile.OpenRead(output);  // a ZIP other tools read too
+        Assert.Equal(3, zip.Entries.Count);
+        Assert.Contains(zip.Entries, e => e.Name == "readme.txt");
+    }
+
+    [Fact]
+    public void ZipPagesKeepsATitleWrittenIntoTheArchive()
+    {
+        var path = Path.Combine(_dir, "titled.zip");
+        WriteZip(path, Encoding.UTF8, "01.jpg", "02.jpg");
+        ZipTitle.Write(path, ".jpg", [9, 9, 9]);
+        var output = Path.Combine(_dir, "titled2.zip");
+
+        ZipPages.WriteWithout(path, ["01.jpg"], output);
+
+        using var book = new ArchiveBook(output);
+        Assert.Equal(["_title.jpg", "02.jpg"], book.Pages.Select(p => p.Name));
+        Assert.Equal([9, 9, 9], book.ReadPage(0));
+    }
+
     private static void WriteZip(string path, Encoding nameEncoding, params string[] names)
     {
         using var zip = new ZipArchive(File.Create(path), ZipArchiveMode.Create, leaveOpen: false, nameEncoding);
