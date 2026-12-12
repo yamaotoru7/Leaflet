@@ -83,6 +83,12 @@ public sealed class AppSettings
         if (SearchHistory.Count > MaxSearchHistory) SearchHistory.RemoveRange(MaxSearchHistory, SearchHistory.Count - MaxSearchHistory);
     }
 
+    /// <summary>
+    /// The reading server books read are reported to and recommendations come from (docs/05-reading-server.md).
+    /// Null: not used.
+    /// </summary>
+    public Reading.ReadingServerOptions? ReadingServer { get; set; }
+
     /// <summary>The installed copy checks the GitHub releases at start, at most once per Updater.Interval.</summary>
     public bool CheckForUpdates { get; set; } = true;
 

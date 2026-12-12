@@ -141,7 +141,9 @@ public partial class MainWindow : Window
             _settingsError = "設定を読めなかったため、既定の設定で起動しました: " + ex.Message;
         }
         ApplySettings();
+        StartReadingServer();
         Closing += (_, _) => SaveSettings();
+        Closing += (_, _) => FinishReading();
         Loaded += OnLoaded;
         PreviewKeyDown += OnPreviewKeyDown;
         PreviewMouseMove += OnPreviewMouseMove;
@@ -563,10 +565,10 @@ public partial class MainWindow : Window
 
     private async Task OpenThumbnailAsync(ThumbnailItem item)
     {
-        // An archive found by the search opens with the search kept, so that going back comes back to it.
-        // A folder is browsed as usual, which ends the search.
+        // An archive found by the search (or recommended) opens with the search kept, so that going back
+        // comes back to it. A folder is browsed as usual, which ends the search.
         if (IsSearchShown) _settings.RememberSearch(_search!.Query);  // the words found something worth opening
-        if (IsSearchShown && item.IsArchive)
+        if (IsFoundShown && item.IsArchive)
         {
             _openingFromSearch = true;
             try
@@ -587,6 +589,11 @@ public partial class MainWindow : Window
     /// <summary>Goes up to the folder above the one shown, with the one left selected. A search goes back to its folder.</summary>
     private async Task ThumbnailsUpAsync()
     {
+        if (IsRecommendShown)
+        {
+            await CloseRecommendationsAsync();
+            return;
+        }
         if (IsSearchShown)
         {
             await CloseSearchAsync();
@@ -655,6 +662,7 @@ public partial class MainWindow : Window
     private async Task ShowSearchAsync(SearchState search, string? select, bool focus)
     {
         _search = search;
+        _recommend = null;
         if (SearchBox.Text != search.Query)
         {
             _settingSearchText = true;
@@ -892,6 +900,7 @@ public partial class MainWindow : Window
         _searchTimer?.Stop();
         _walkCancel?.Cancel();
         _search = null;
+        _recommend = null;
         SearchBar.Visibility = Visibility.Collapsed;
     }
 
@@ -963,7 +972,8 @@ public partial class MainWindow : Window
         // A search result is told with where it is under the folder searched.
         var count = Thumbs.SelectedItems.Count;
         StatusText.Text = count > 1 ? $"{count} 個を選んでいます"
-            : IsSearchShown ? Path.GetRelativePath(_search!.Root, item.Path) : item.Name;
+            : IsSearchShown ? Path.GetRelativePath(_search!.Root, item.Path)
+            : item.Note is { } note ? $"{item.Name}  ・  {note}" : item.Name;
         if (_syncingSelection || !ReferenceEquals(FileList.ItemsSource, Thumbs.ItemsSource)) return;
         CopySelection(e, FileList);
     }
@@ -1057,6 +1067,12 @@ public partial class MainWindow : Window
             return;
         }
         var book = _cache.Book is ArchiveBook archive ? archive.Path : _cache.Book.Location;
+        // A book opened from the recommendations goes back to them, with the book selected.
+        if (_recommend is { } recommend && recommend.Items.Any(i => AppSettings.SameLocation(i.Path, book)))
+        {
+            await ShowKeptRecommendationsAsync(recommend, select: book);
+            return;
+        }
         // A book found by a search goes back to that search, with the book selected.
         if (_search is { } search && FolderIndex.IsSameOrUnder(book, search.Root))
         {
@@ -1316,6 +1332,7 @@ public partial class MainWindow : Window
     private void Show(Spread spread, PageImage[] pages)
     {
         _settings.Remember(_cache!.Book.Location, spread.First, _items[spread.First].Entry.Name, DateTime.Now);
+        NoteReading(_cache.Book, spread);
         foreach (var item in _items.Skip(_spread.First).Take(_spread.Count)) item.IsShown = false;
         _spread = spread;
         foreach (var item in _items.Skip(spread.First).Take(spread.Count)) item.IsShown = true;
@@ -1485,7 +1502,11 @@ public partial class MainWindow : Window
         {
             e.Handled = true;
             await RefreshTreeAsync();
-            if (IsSearchShown && _search is { } search)
+            if (IsRecommendShown)
+            {
+                await ShowRecommendationsAsync();  // others
+            }
+            else if (IsSearchShown && _search is { } search)
             {
                 // The folders are read again for the search too.
                 _thumbnails.ForgetUncertain();
@@ -1535,7 +1556,8 @@ public partial class MainWindow : Window
         {
             e.Handled = true;
             // Esc on the search results ends the search (rather than quitting).
-            if (key == Key.Escape && IsSearchShown) await CloseSearchAsync();
+            if (key == Key.Escape && IsRecommendShown) await CloseRecommendationsAsync();
+            else if (key == Key.Escape && IsSearchShown) await CloseSearchAsync();
             else if (key == Key.Escape && _cache is null) Close();
             else await BackToShelfAsync();
             return;
@@ -1818,6 +1840,7 @@ public partial class MainWindow : Window
     private void CloseBook(string location)
     {
         if (_cache is null) return;
+        CloseReading();
         _cache.Dispose();
         _cache = null;
         _items = [];

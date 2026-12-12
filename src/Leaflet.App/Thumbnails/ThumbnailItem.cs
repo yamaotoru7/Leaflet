@@ -61,6 +61,12 @@ public sealed class ThumbnailItem : INotifyPropertyChanged, Files.IFileItem
     /// <summary>An image file of the folder shown: opens the folder as a book at this image.</summary>
     public bool IsImage { get; }
 
+    /// <summary>Said of the item where it is shown, such as why it is recommended; null for nothing.</summary>
+    public string? Note { get; init; }
+
+    /// <summary>The name, with the note under it.</summary>
+    public string ToolTipText => Note is null ? Name : Name + "\n" + Note;
+
     public bool IsFolderItem { get; }
 
     public bool IsRenaming

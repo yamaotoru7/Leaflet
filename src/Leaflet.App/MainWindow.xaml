@@ -19,6 +19,8 @@
                     <MenuItem Header="(なし)" IsEnabled="False" />
                 </MenuItem>
                 <Separator />
+                <MenuItem Header="読書記録サーバーとの連携(_L)..." Click="ReadingServer_Click" />
+                <Separator />
                 <MenuItem Header="終了(_X)" Click="Exit_Click" />
             </MenuItem>
             <MenuItem Header="移動(_M)">
@@ -59,6 +61,10 @@
 
         <DockPanel x:Name="AddressPanel" DockPanel.Dock="Top" Margin="2">
             <TextBlock DockPanel.Dock="Left" Text="アドレス" VerticalAlignment="Center" Margin="2,0,6,0" />
+            <!-- Shown when a reading server is set (ファイル > 読書記録サーバーとの連携). -->
+            <Button x:Name="RecommendButton" DockPanel.Dock="Right" Content="おすすめ" Margin="4,0,0,0" Padding="10,1"
+                    Visibility="Collapsed" Click="Recommend_Click"
+                    ToolTip="読書記録サーバーがすすめる書庫（よく読む書庫や、それに似た書庫など）をサムネイルで出します。出ているときに押すと別のおすすめ" />
             <TextBox x:Name="AddressBox" KeyDown="AddressBox_KeyDown" VerticalContentAlignment="Center" />
         </DockPanel>
 
@@ -347,7 +353,7 @@
                             <Grid Margin="0,4,0,0" Height="32">
                                 <TextBlock Text="{Binding Name}" Foreground="#DDDDDD"
                                            TextAlignment="Center" TextWrapping="Wrap" TextTrimming="CharacterEllipsis"
-                                           ToolTip="{Binding Name}"
+                                           ToolTip="{Binding ToolTipText}"
                                            Visibility="{Binding IsRenaming, Converter={StaticResource Hidden}}" />
                                 <!-- F2: the name edited in place. -->
                                 <TextBox Tag="rename" TextWrapping="Wrap" AcceptsReturn="False" Padding="0"

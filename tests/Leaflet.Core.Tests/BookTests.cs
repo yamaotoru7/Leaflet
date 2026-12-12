@@ -199,6 +199,41 @@ public sealed class BookTests : IDisposable
         Assert.Equal([9, 9, 9], book.ReadPage(0));
     }
 
+    [Theory]
+    [InlineData(932, "新しい.jpg")]
+    [InlineData(932, "😀.jpg")]  // not in Shift_JIS: written as UTF-8
+    [InlineData(65001, "新しい.jpg")]
+    public void ZipPagesRenamesAnEntry(int codePage, string newName)
+    {
+        var path = Path.Combine(_dir, "rename.zip");
+        WriteZip(path, Encoding.GetEncoding(codePage), "表紙.jpg", @"中\02.jpg", "03.jpg");
+        var output = Path.Combine(_dir, "renamed.zip");
+
+        var written = ZipPages.WriteRenamed(path, @"中\02.jpg", newName, output);
+
+        Assert.Equal(@"中\" + newName, written);
+        using var book = new ArchiveBook(output);
+        Assert.Equal(new[] { "03.jpg", "表紙.jpg", @"中\" + newName }.Order(StringComparer.Ordinal), book.Pages.Select(p => p.Name).Order(StringComparer.Ordinal));
+        var index = book.Pages.ToList().FindIndex(p => p.Name == written);
+        Assert.Equal(@"中\02.jpg", Encoding.UTF8.GetString(book.ReadPage(index)));  // the data is the old entry's
+        using var zip = ZipFile.OpenRead(output);  // a ZIP other tools read too
+        Assert.Equal(3, zip.Entries.Count);
+    }
+
+    [Fact]
+    public void ZipPagesRefusesANameTaken()
+    {
+        var path = Path.Combine(_dir, "taken.zip");
+        WriteZip(path, Encoding.UTF8, "01.jpg", "02.jpg");
+        var output = Path.Combine(_dir, "taken2.zip");
+
+        Assert.Throws<InvalidOperationException>(() => ZipPages.WriteRenamed(path, "01.jpg", "02.JPG", output));
+        Assert.False(File.Exists(output));
+        ZipPages.WriteRenamed(path, "01.jpg", "01.JPG", output);  // only the case changes
+        using var book = new ArchiveBook(output);
+        Assert.Equal(["01.JPG", "02.jpg"], book.Pages.Select(p => p.Name));
+    }
+
     private static void WriteZip(string path, Encoding nameEncoding, params string[] names)
     {
         using var zip = new ZipArchive(File.Create(path), ZipArchiveMode.Create, leaveOpen: false, nameEncoding);

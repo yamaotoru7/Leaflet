@@ -7,6 +7,7 @@ using System.Windows.Interop;
 using System.Windows.Media;
 using System.Windows.Threading;
 using Leaflet.App.Files;
+using Leaflet.App.Imaging;
 using Leaflet.App.Thumbnails;
 using Leaflet.App.Tree;
 using Leaflet.Core.Books;
@@ -60,7 +61,7 @@ public partial class MainWindow
     private string? FocusedFolder()
     {
         if (FolderTree.IsKeyboardFocusWithin) return FolderTree.SelectedItem is TreeNode { IsFolderItem: true } node ? node.Path : null;
-        if ((Thumbs.IsKeyboardFocusWithin || FileList.IsKeyboardFocusWithin) && _thumbnailFolder is { } shown && !IsSearchShown) return shown;
+        if ((Thumbs.IsKeyboardFocusWithin || FileList.IsKeyboardFocusWithin) && _thumbnailFolder is { } shown && !IsFoundShown) return shown;
         return null;
     }
 
@@ -416,7 +417,7 @@ public partial class MainWindow
                 await UpdateSearchResultsAsync(always: false);
                 SelectThumbnails(select);
             }
-            else if (changed.Any(f => AppSettings.SameLocation(f, shown)))
+            else if (!IsRecommendShown && changed.Any(f => AppSettings.SameLocation(f, shown)))
             {
                 var keep = select.Count > 0 ? select : SelectedThumbnails().Select(i => i.Path).ToList();
                 await ListFolderAsync(shown, keep.FirstOrDefault(), focus: false);
@@ -496,7 +497,7 @@ public partial class MainWindow
     /// <summary>Lists the folder shown again when what is in it changed, keeping the selection and the focus.</summary>
     private async Task RelistIfChangedAsync()
     {
-        if (_thumbnailFolder is not { } folder || IsSearchShown) return;
+        if (_thumbnailFolder is not { } folder || IsFoundShown) return;
         if (_renaming is not null || _dragStart is not null)
         {
             _shownTimer?.Start();  // not while a name is edited or a drag is starting: later
@@ -513,7 +514,7 @@ public partial class MainWindow
                 return [];
             }
         });
-        if (!AppSettings.SameLocation(_thumbnailFolder ?? "", folder) || IsSearchShown || Thumbs.ItemsSource is not List<ThumbnailItem> shown) return;
+        if (!AppSettings.SameLocation(_thumbnailFolder ?? "", folder) || IsFoundShown || Thumbs.ItemsSource is not List<ThumbnailItem> shown) return;
         if (shown.Select(i => i.Path).SequenceEqual(children.Select(c => c.FullName), StringComparer.OrdinalIgnoreCase)) return;
         var keep = SelectedThumbnails().Select(i => i.Path).ToList();
         var focus = Thumbs.IsKeyboardFocusWithin;
@@ -720,7 +721,7 @@ public partial class MainWindow
         {
             return (folder.Path, folder);
         }
-        return IsSearchShown ? (null, null) : (_thumbnailFolder, null);
+        return IsFoundShown ? (null, null) : (_thumbnailFolder, null);
     }
 
     private void FileDrop_DragOver(object sender, DragEventArgs e)
@@ -861,6 +862,11 @@ public partial class MainWindow
                 var deletable = CanDeletePages(_cache.Book);
                 menu.Items.Add(Enabled(Item(deletable ? "削除(_D)" : "削除（フォルダーと ZIP の書庫だけ）", false,
                     () => _ = DeletePagesAsync(pages)), deletable));
+                if (pages is [var renamePage])
+                {
+                    menu.Items.Add(Enabled(Item(deletable ? "名前の変更(_M)..." : "名前の変更（フォルダーと ZIP の書庫だけ）", false,
+                        () => _ = RenamePageAsync(renamePage)), deletable));
+                }
                 if (pages is [var titlePage] && !(titlePage.Index == 0 && IsBookTitle(_cache.Book, titlePage.Entry)))
                 {
                     var book = _cache.Book;
@@ -879,7 +885,7 @@ public partial class MainWindow
             }
             var onItem = e.OriginalSource is DependencyObject clicked && ItemsControl.ContainerFromElement((ItemsControl)sender, clicked) is not null;
             items = onItem ? SelectedThumbnails() : [];
-            folder = IsSearchShown ? null : _thumbnailFolder;
+            folder = IsFoundShown ? null : _thumbnailFolder;
             if (items is [ThumbnailItem only]) open = () => _ = OpenThumbnailAsync(only);
         }
 
@@ -963,7 +969,7 @@ public partial class MainWindow
         // The folders above it may show its picture: made again when seen (their own time has not changed).
         _thumbnails.ForgetAround(folder);
         // The folder watcher lists it again too; this shows it at once, with the new title selected.
-        if (_thumbnailFolder is { } shown && !IsSearchShown && AppSettings.SameLocation(shown, folder))
+        if (_thumbnailFolder is { } shown && !IsFoundShown && AppSettings.SameLocation(shown, folder))
         {
             await ShowThumbnailsAsync(shown, written, Thumbs.IsKeyboardFocusWithin);
         }
@@ -1216,45 +1222,129 @@ public partial class MainWindow
         {
             var message = $"{label} を書庫から削除します。\n\n書庫を作り直し、元の書庫はごみ箱に移します（ごみ箱から元に戻せます）。";
             if (MessageBox.Show(this, message, "ページの削除", MessageBoxButton.OKCancel, MessageBoxImage.Warning) != MessageBoxResult.OK) return;
-            var path = book.Path;
             var names = pages.Select(p => p.Entry.Name).ToList();
-            var temporary = Path.Combine(Path.GetDirectoryName(path)!, $".{Path.GetFileName(path)}.{Guid.NewGuid():N}.tmp");
-            StatusText.Text = "書庫を作り直しています: " + Path.GetFileName(path);
-            // The archive is closed while it is written, and opened again after.
-            _cache = null;
-            await cache.CloseAsync();
-            try
-            {
-                await Task.Run(() => ZipPages.WriteWithout(path, names, temporary));
-                await ShellFileOperation.DeleteAsync(OwnerHandle, [path], recycle: true, confirm: false);  // asked for above
-                if (await Task.Run(() => File.Exists(path))) throw new IOException("元の書庫をごみ箱に移せませんでした。");
-                await Task.Run(() => File.Move(temporary, path));
-            }
-            catch (Exception ex)
-            {
-                error = "削除できませんでした: " + ex.Message;
-            }
-            finally
-            {
-                try
-                {
-                    // Left only when something failed before the copy took the archive's place.
-                    if (File.Exists(temporary) && File.Exists(path)) File.Delete(temporary);
-                }
-                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-                {
-                    // A stray temporary file; nothing more to do.
-                }
-            }
-            if (error is not null && !File.Exists(path) && File.Exists(temporary))
-            {
-                error += $"（作り直した書庫は {temporary} にあります）";
-            }
+            StatusText.Text = "書庫を作り直しています: " + Path.GetFileName(book.Path);
+            error = await RewriteArchiveAsync(cache, (path, temporary) => ZipPages.WriteWithout(path, names, temporary));
+            if (error is not null) error = "削除できませんでした: " + error;
         }
         // The folders above the book may show its picture: made again when seen.
         _thumbnails.ForgetAround(book.Path);
         await OpenAsync(location, revealInTree: false, pageName: shown);
         StatusText.Text = error ?? $"{label} を削除しました";
+    }
+
+    /// <summary>
+    /// The page list's "名前の変更" for one page: asks for the new name, then renames the image file in a folder, or
+    /// in a ZIP archive writes the archive again with the new name (the old archive goes to the recycle bin). The
+    /// book is opened again at the page shown.
+    /// </summary>
+    private async Task RenamePageAsync(PageItem page)
+    {
+        if (_cache is not { } cache) return;
+        var book = cache.Book;
+        if (!CanDeletePages(book)) return;
+        var name = page.Name;
+        while (true)
+        {
+            if (NameDialog.Ask(this, "名前の変更", $"{page.Name} の新しい名前:", name) is not { } typed) return;
+            name = typed;
+            if (name.Length == 0 || name == page.Name) return;
+            if (FileRules.NameProblem(name) is not { } problem) break;
+            MessageBox.Show(this, problem, "名前の変更", MessageBoxButton.OK, MessageBoxImage.Warning);
+        }
+        if (!FileTypes.IsImage(name)
+            && MessageBox.Show(this, "画像の拡張子ではない名前にすると、ページとして表示されなくなります。\n変更しますか?", "名前の変更",
+                MessageBoxButton.YesNo, MessageBoxImage.Warning) != MessageBoxResult.Yes)
+        {
+            return;
+        }
+        var location = book.Location;
+        var newEntryName = page.Entry.Folder.Length == 0 ? name : page.Entry.Folder + "\\" + name;
+        // The page shown stays shown, under its new name; one that is no longer a page gives way to the next.
+        var from = Math.Min(_spread.First, book.Pages.Count - 1);
+        var shown = from != page.Index ? book.Pages[from].Name
+            : FileTypes.IsImage(name) ? newEntryName
+            : book.Pages.Count > 1 ? book.Pages[from + 1 < book.Pages.Count ? from + 1 : from - 1].Name : null;
+
+        string? error = null;
+        if (book is FolderBook folderBook)
+        {
+            var path = Path.Combine(folderBook.Path, page.Entry.Name);
+            var target = Path.Combine(folderBook.Path, newEntryName);
+            var caseOnly = string.Equals(path, target, StringComparison.OrdinalIgnoreCase);
+            if (!caseOnly && await Task.Run(() => File.Exists(target) || Directory.Exists(target)))
+            {
+                StatusText.Text = "同じ名前のファイルがあります: " + name;
+                return;
+            }
+            try
+            {
+                await ShellFileOperation.RenameAsync(OwnerHandle, path, name);
+            }
+            catch (Exception ex)
+            {
+                StatusText.Text = "名前を変えられませんでした: " + ex.Message;
+                return;
+            }
+            if (!caseOnly && await Task.Run(() => File.Exists(path)))
+            {
+                StatusText.Text = "名前を変えませんでした";
+                return;
+            }
+        }
+        else
+        {
+            StatusText.Text = "書庫を作り直しています: " + Path.GetFileName(book.Path);
+            error = await RewriteArchiveAsync(cache, (path, temporary) => ZipPages.WriteRenamed(path, page.Entry.Name, name, temporary));
+            if (error is not null) error = "名前を変えられませんでした: " + error;
+        }
+        // The folders above the book may show its picture: made again when seen.
+        _thumbnails.ForgetAround(book.Path);
+        await OpenAsync(location, revealInTree: false, pageName: shown);
+        StatusText.Text = error ?? $"{page.Name} を {name} にしました";
+    }
+
+    /// <summary>
+    /// Writes the open ZIP archive again: <paramref name="write"/> writes the new archive (from the archive's path to
+    /// a temporary file beside it), which then takes the archive's place, and the old archive goes to the recycle
+    /// bin. The book is closed first; the caller opens it again. Returns what went wrong, or null.
+    /// </summary>
+    private async Task<string?> RewriteArchiveAsync(PageCache cache, Action<string, string> write)
+    {
+        var path = cache.Book.Path;
+        var temporary = Path.Combine(Path.GetDirectoryName(path)!, $".{Path.GetFileName(path)}.{Guid.NewGuid():N}.tmp");
+        string? error = null;
+        // The archive is closed while it is written, and opened again after.
+        if (_cache == cache) _cache = null;
+        await cache.CloseAsync();
+        try
+        {
+            await Task.Run(() => write(path, temporary));
+            await ShellFileOperation.DeleteAsync(OwnerHandle, [path], recycle: true, confirm: false);  // asked for by the caller
+            if (await Task.Run(() => File.Exists(path))) throw new IOException("元の書庫をごみ箱に移せませんでした。");
+            await Task.Run(() => File.Move(temporary, path));
+        }
+        catch (Exception ex)
+        {
+            error = ex.Message;
+        }
+        finally
+        {
+            try
+            {
+                // Left only when something failed before the copy took the archive's place.
+                if (File.Exists(temporary) && File.Exists(path)) File.Delete(temporary);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                // A stray temporary file; nothing more to do.
+            }
+        }
+        if (error is not null && !File.Exists(path) && File.Exists(temporary))
+        {
+            error += $"（作り直した書庫は {temporary} にあります）";
+        }
+        return error;
     }
 
     private static MenuItem Enabled(MenuItem item, bool enabled)
