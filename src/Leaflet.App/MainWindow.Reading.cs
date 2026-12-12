@@ -7,6 +7,7 @@ using Leaflet.App.Reading;
 using Leaflet.App.Thumbnails;
 using Leaflet.Core.Books;
 using Leaflet.Core.Reading;
+using Leaflet.Core.Settings;
 using Leaflet.Core.Viewing;
 
 namespace Leaflet.App;
@@ -125,7 +126,10 @@ public partial class MainWindow
     // The button shows the books the server recommends in the thumbnail list, like the results of a search:
     // Enter opens one, Esc on the book comes back to them, and Esc on them goes to the folder of the one
     // selected. Pressing the button while they are shown asks for others. Books that are not on this
-    // computer (any more) are left out.
+    // computer (any more) are left out. A volume of a series (the server says which) is shown as the folder
+    // that holds it, once for all its volumes recommended; Enter on it browses the folder, with the volume
+    // recommended first selected, and Esc in that folder comes back to the recommendations (as long as the
+    // folder is shown, or a book is read from it).
 
     /// <summary>The recommendations shown, or kept while a book opened from them is read. Null when there are none.</summary>
     private RecommendState? _recommend;
@@ -135,6 +139,18 @@ public partial class MainWindow
 
     /// <summary>The recommendations are on screen (not only kept for coming back from a book).</summary>
     private bool IsRecommendShown => _recommend is not null && _thumbnailFolder is not null;
+
+    /// <summary>
+    /// The folder of a series opened from the recommendations, with them, for Esc to come back to them.
+    /// Forgotten when another folder is shown (<see cref="ListFolderAsync"/>) or the recommendations are.
+    /// </summary>
+    private SeriesFromRecommend? _seriesFromRecommend;
+
+    private sealed record SeriesFromRecommend(RecommendState State, string Folder);
+
+    /// <summary>The folder of a series opened from the recommendations is on screen.</summary>
+    private bool IsRecommendedSeriesShown =>
+        _seriesFromRecommend is { } series && _thumbnailFolder is { } shown && !IsFoundShown && AppSettings.SameLocation(series.Folder, shown);
 
     /// <summary>The thumbnail list shows results (of a search or recommendations), not a folder's contents.</summary>
     private bool IsFoundShown => IsSearchShown || IsRecommendShown;
@@ -186,6 +202,7 @@ public partial class MainWindow
 
     private (int Version, bool Focus) BeginRecommendations(string root, bool focus)
     {
+        _seriesFromRecommend = null;
         var kept = _recommend;
         EndSearch();  // which forgets the recommendations too
         _recommend = kept;
@@ -198,18 +215,45 @@ public partial class MainWindow
     private async Task FillRecommendationsAsync(RecommendState state, string? select, bool focus, int version)
     {
         // Only the books on this computer: the server may know of books on a drive that is not here.
-        var found = await Task.Run(() => state.Items
-            .Select(item => (Item: item, File: new FileInfo(item.Path)))
-            .Where(pair => Path.IsPathFullyQualified(pair.Item.Path) && pair.File.Exists)
-            .ToList());
+        // A volume of a series is shown as the folder of the series.
+        var shelf = await Task.Run(() => RecommendationShelf.Arrange(state.Items, File.Exists, IsSeriesFolder));
         if (version != _thumbnailVersion) return;
         var (lastPage, marked) = ReadingMarks();
-        var items = found
-            .Select(pair => new ThumbnailItem(pair.File, lastPage(pair.File.FullName), marked(pair.File.FullName)) { Note = pair.Item.Reason })
+        var items = shelf
+            .Select(entry => entry.IsSeriesFolder
+                ? new ThumbnailItem(new DirectoryInfo(entry.Path), lastPage(entry.Path), marked(entry.Path))
+                {
+                    Note = RecommendationShelf.Note(entry),
+                    SelectInside = entry.Items[0].Path,
+                }
+                : new ThumbnailItem(new FileInfo(entry.Path), lastPage(entry.Path), marked(entry.Path)) { Note = RecommendationShelf.Note(entry) })
             .ToList();
         FillThumbnails(items, select, focus, version, "おすすめできる書庫がありません");
-        var missing = state.Items.Count - items.Count;
-        PageStatus.Text = missing > 0 ? $"{items.Count} 冊（見つからない {missing} 冊を除く）" : $"{items.Count} 冊";
+        var shown = shelf.Sum(e => e.Items.Count);
+        var missing = state.Items.Select(i => i.Path).Distinct(StringComparer.OrdinalIgnoreCase).Count() - shown;
+        var series = shelf.Count(e => e.IsSeriesFolder);
+        var count = series > 0 ? $"{items.Count} 件（シリーズ {series}）" : $"{items.Count} 冊";
+        PageStatus.Text = missing > 0 ? $"{count}（見つからない {missing} 冊を除く）" : count;
+    }
+
+    /// <summary>The folder holds no other folders, so it can stand for the series of a book in it.</summary>
+    private static bool IsSeriesFolder(string folder)
+    {
+        try
+        {
+            return !Directory.EnumerateDirectories(folder).Any();
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>Esc in the folder of a series opened from the recommendations: back to them, with the folder selected.</summary>
+    private async Task BackToRecommendationsAsync()
+    {
+        if (_seriesFromRecommend is not { } series) return;
+        await ShowKeptRecommendationsAsync(series.State, select: series.Folder);
     }
 
     /// <summary>Esc on the recommendations: the folder of the book selected, with it selected (or the folder shown before).</summary>

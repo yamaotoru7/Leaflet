@@ -64,6 +64,9 @@ public sealed class ThumbnailItem : INotifyPropertyChanged, Files.IFileItem
     /// <summary>Said of the item where it is shown, such as why it is recommended; null for nothing.</summary>
     public string? Note { get; init; }
 
+    /// <summary>For a folder: the item in it to select when it is browsed (the volume recommended from a series), or null.</summary>
+    public string? SelectInside { get; init; }
+
     /// <summary>The name, with the note under it.</summary>
     public string ToolTipText => Note is null ? Name : Name + "\n" + Note;
 

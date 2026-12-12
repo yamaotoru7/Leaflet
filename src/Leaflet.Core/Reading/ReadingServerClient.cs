@@ -13,9 +13,13 @@ public sealed record ReadingServerOptions(string Url, string Token)
 }
 
 /// <summary>A book the reading server recommends, and why.</summary>
+/// <param name="Series">The series the book is a volume of, if the server knows of one.</param>
 public sealed record Recommendation(
     int Id, string Path, string Title, IReadOnlyList<string> Authors, string? Circle, string Reason,
-    string AnalysisStatus, Uri? Cover);
+    string AnalysisStatus, Uri? Cover, RecommendedSeries? Series = null);
+
+/// <summary>A series as the reading server sees it: its title and how many of its volumes it knows.</summary>
+public sealed record RecommendedSeries(string Title, int Volumes);
 
 public sealed record ReadingServerStatus(string App, string Version, int Books);
 
@@ -79,7 +83,8 @@ public sealed class ReadingServerClient : IDisposable
             .Where(i => !string.IsNullOrEmpty(i.Path))
             .Select(i => new Recommendation(i.Id, i.Path!, i.Title ?? System.IO.Path.GetFileNameWithoutExtension(i.Path!),
                 i.Authors ?? [], i.Circle, i.Reason ?? "", i.AnalysisStatus ?? "",
-                i.CoverUrl is { Length: > 0 } cover ? new Uri(BaseUri, cover.TrimStart('/')) : null))
+                i.CoverUrl is { Length: > 0 } cover ? new Uri(BaseUri, cover.TrimStart('/')) : null,
+                i.Series is { Title: { Length: > 0 } title } series ? new RecommendedSeries(title, series.Volumes) : null))
             .ToList();
     }
 
@@ -149,5 +154,12 @@ public sealed class ReadingServerClient : IDisposable
         public string? Reason { get; set; }
         public string? AnalysisStatus { get; set; }
         public string? CoverUrl { get; set; }
+        public SeriesBody? Series { get; set; }
+    }
+
+    private sealed class SeriesBody
+    {
+        public string? Title { get; set; }
+        public int Volumes { get; set; }
     }
 }

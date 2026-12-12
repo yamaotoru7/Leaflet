@@ -118,7 +118,8 @@ public sealed class ReadingTests
             _ => Respond(HttpStatusCode.OK, """
                 {"items": [
                   {"id": 5, "path": "D:\\books\\a.zip", "title": "A", "authors": ["X"], "circle": null,
-                   "reason": "よく読む", "analysis_status": "complete", "cover_url": "/cover/5.jpg", "extra": 1},
+                   "reason": "よく読む", "analysis_status": "complete", "cover_url": "/cover/5.jpg", "extra": 1,
+                   "series": {"title": "A", "volumes": 3, "url": "/?series=a"}},
                   {"id": 6, "path": "D:\\books\\b.zip", "title": null, "reason": "ほかの書庫から", "cover_url": null},
                   {"id": 7, "title": "no path"}
                 ]}
@@ -135,8 +136,40 @@ public sealed class ReadingTests
         Assert.Equal(["X"], items[0].Authors);
         Assert.Equal("よく読む", items[0].Reason);
         Assert.Equal(new Uri("http://127.0.0.1:8765/cover/5.jpg"), items[0].Cover);
+        Assert.Equal(new RecommendedSeries("A", 3), items[0].Series);
         Assert.Equal("b", items[1].Title);
         Assert.Null(items[1].Cover);
+        Assert.Null(items[1].Series);
+    }
+
+    private static Recommendation Book(string path, string reason, RecommendedSeries? series = null) =>
+        new(0, path, Path.GetFileNameWithoutExtension(path), [], null, reason, "", null, series);
+
+    [Fact]
+    public void ShelfShowsASeriesAsItsFolderOnce()
+    {
+        var ten = new RecommendedSeries("Ten", 12);
+        var other = new RecommendedSeries("Other", 2);
+        var shelf = RecommendationShelf.Arrange(
+        [
+            Book(@"D:\Books\Ten\Ten 03.zip", "続き", ten),
+            Book(@"D:\Books\One.zip", "よく読む"),
+            Book(@"D:\Books\Ten\Ten 05.zip", "近い", ten),
+            Book(@"D:\Books\Author\Other 1.zip", "作者", other),  // in a folder with subfolders: a book
+            Book(@"E:\Gone\Ten 01.zip", "続き", ten),  // not on this computer
+            Book(@"D:\Books\One.zip", "重複"),
+            Book(@"relative\x.zip", "?"),
+        ],
+            exists: path => !path.StartsWith(@"E:\"),
+            isSeriesFolder: folder => !folder.EndsWith("Author"));
+
+        Assert.Equal([@"D:\Books\Ten", @"D:\Books\One.zip", @"D:\Books\Author\Other 1.zip"], shelf.Select(s => s.Path));
+        Assert.True(shelf[0].IsSeriesFolder);
+        Assert.Equal([@"D:\Books\Ten\Ten 03.zip", @"D:\Books\Ten\Ten 05.zip"], shelf[0].Items.Select(i => i.Path));
+        Assert.False(shelf[1].IsSeriesFolder);
+        Assert.False(shelf[2].IsSeriesFolder);
+        Assert.Equal("シリーズ「Ten」 全 12 冊: Ten 03（続き）、Ten 05（近い）", RecommendationShelf.Note(shelf[0]));
+        Assert.Equal("作者", RecommendationShelf.Note(shelf[2]));
     }
 
     private static HttpResponseMessage Respond(HttpStatusCode status, string json) =>

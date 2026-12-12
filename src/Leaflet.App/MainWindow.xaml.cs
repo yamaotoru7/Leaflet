@@ -459,6 +459,8 @@ public partial class MainWindow : Window
     /// <summary>The subfolders, archives and images of <paramref name="folder"/> as thumbnails.</summary>
     private async Task ListFolderAsync(string folder, string? select, bool focus)
     {
+        // Another folder than the series opened from the recommendations: Esc no longer goes back to them.
+        if (_seriesFromRecommend is { } series && !AppSettings.SameLocation(series.Folder, folder)) _seriesFromRecommend = null;
         (var version, focus) = BeginThumbnails(folder, focus);
         WatchShownFolder(folder);
         StatusText.Text = "読み込んでいます: " + folder;
@@ -582,13 +584,28 @@ public partial class MainWindow : Window
             return;
         }
         // An image opens its folder as a book at that image.
-        if (item.IsArchive || item.IsImage) await OpenAsync(item.Path);
-        else await BrowseFolderAsync(item.Path, select: null, focus: true);
+        if (item.IsArchive || item.IsImage)
+        {
+            await OpenAsync(item.Path);
+            return;
+        }
+        // The folder of a recommended series: Esc in it comes back to the recommendations.
+        if (IsRecommendShown && item.SelectInside is not null) _seriesFromRecommend = new SeriesFromRecommend(_recommend!, item.Path);
+        await BrowseFolderAsync(item.Path, select: item.SelectInside, focus: true);
     }
 
-    /// <summary>Goes up to the folder above the one shown, with the one left selected. A search goes back to its folder.</summary>
+    /// <summary>
+    /// Goes up to the folder above the one shown, with the one left selected. A search goes back to its folder,
+    /// and the folder of a series opened from the recommendations to them.
+    /// </summary>
     private async Task ThumbnailsUpAsync()
     {
+        // The folder of a series opened from the recommendations goes back to them, as Esc does.
+        if (IsRecommendedSeriesShown)
+        {
+            await BackToRecommendationsAsync();
+            return;
+        }
         if (IsRecommendShown)
         {
             await CloseRecommendationsAsync();
@@ -1558,6 +1575,7 @@ public partial class MainWindow : Window
             // Esc on the search results ends the search (rather than quitting).
             if (key == Key.Escape && IsRecommendShown) await CloseRecommendationsAsync();
             else if (key == Key.Escape && IsSearchShown) await CloseSearchAsync();
+            else if (key == Key.Escape && IsRecommendedSeriesShown) await BackToRecommendationsAsync();
             else if (key == Key.Escape && _cache is null) Close();
             else await BackToShelfAsync();
             return;
