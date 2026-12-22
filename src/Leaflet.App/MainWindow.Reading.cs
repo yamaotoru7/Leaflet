@@ -209,6 +209,7 @@ public partial class MainWindow
         var begun = BeginThumbnails(root, focus);
         WatchShownFolder(null);
         Title = "Leaflet - おすすめ";
+        ShowAddressLabel("おすすめ");
         return begun;
     }
 

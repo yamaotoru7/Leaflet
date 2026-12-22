@@ -48,6 +48,11 @@ public sealed class AppSettings
     /// <summary>Reading past the last page opens the next book.</summary>
     public bool MoveToNextBook { get; set; } = true;
 
+    /// <summary>
+    /// In an author's folder, "[作者名] タイトル.zip" is shown and sorted as "タイトル.zip" (Books.AuthorPrefix).
+    /// </summary>
+    public bool HideAuthorInAuthorFolder { get; set; } = true;
+
     /// <summary>Height of a picture in the thumbnail list, in pixels (small 120, medium 180, large 240).</summary>
     public int ThumbnailSize { get; set; } = 180;
 

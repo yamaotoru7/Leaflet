@@ -889,8 +889,12 @@ public partial class MainWindow
             if (items is [ThumbnailItem only]) open = () => _ = OpenThumbnailAsync(only);
         }
 
-        if (open is not null) menu.Items.Add(Item("開く(_O)", false, open, inTree ? null : "Enter"));
-        if (!inTree && items is [ThumbnailItem titleSource] && !CoverFinder.IsTitle(titleSource.Name))
+        if (open is not null) menu.Items.Add(Item(items is [ThumbnailItem { IsUnsupported: true }] ? "標準のアプリで開く(_O)" : "開く(_O)", false, open, inTree ? null : "Enter"));
+        if (items is [{ IsFolderItem: false } file])
+        {
+            menu.Items.Add(Item("アプリを指定して開く(_A)...", false, () => OpenWithChosenApp(file.Path)));
+        }
+        if (!inTree && items is [ThumbnailItem { IsUnsupported: false } titleSource] && !CoverFinder.IsTitle(titleSource.Name))
         {
             menu.Items.Add(Item("タイトルにする(_L)", false, () => _ = MakeTitleAsync(titleSource)));
         }
@@ -1113,12 +1117,11 @@ public partial class MainWindow
     {
         if (_cache is not { } cache) return;
         var book = cache.Book;
-        var location = book.Location;
         var shown = _spread.First < book.Pages.Count ? book.Pages[_spread.First].Name : null;
         StatusText.Text = "タイトルにしています: " + label;
 
         string? error = null;
-        string written;
+        var written = "";
         if (book is FolderBook folderBook)
         {
             var old = await Task.Run(() => TitleImage.Existing(folderBook.Path));
@@ -1148,27 +1151,39 @@ public partial class MainWindow
                 StatusText.Text = "タイトルを書き出せませんでした: " + ex.Message;
                 return;
             }
+            await ReopenBookAsync(book, shown);
         }
         else
         {
-            // The archive is closed while it is written, and opened again after.
-            _cache = null;
-            await cache.CloseAsync();
-            try
+            BusyDialog.Run(this, Path.GetFileName(book.Path), "タイトルを書き込んでいます…", async busy =>
             {
-                written = await Task.Run(() => ZipTitle.Write(book.Path, extension, bytes));
-            }
-            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException or InvalidDataException)
-            {
-                written = "";
-                error = "タイトルを書き込めませんでした: " + ex.Message;
-            }
+                // The archive is closed while it is written, and opened again after.
+                _cache = null;
+                await cache.CloseAsync();
+                try
+                {
+                    written = await Task.Run(() => ZipTitle.Write(book.Path, extension, bytes));
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException or InvalidDataException)
+                {
+                    error = "タイトルを書き込めませんでした: " + ex.Message;
+                }
+                await ReopenBookAsync(book, shown, busy);
+            });
         }
-        // The folders above the book may show its picture: made again when seen (their own time has not changed).
-        if (error is null) _thumbnails.ForgetAround(book.Path);
-        // Opened again: the title is the first page now, the page shown stays shown.
-        await OpenAsync(location, revealInTree: false, pageName: shown);
         StatusText.Text = error ?? $"{label} を {written} にしました";
+    }
+
+    /// <summary>
+    /// Opens the book again after its pages changed, at the page <paramref name="shown"/>. The search or the
+    /// recommendations it was opened from are kept to go back to.
+    /// </summary>
+    private async Task ReopenBookAsync(IBook book, string? shown, BusyDialog? busy = null)
+    {
+        busy?.Step("書庫を開き直しています…");
+        // The folders above the book may show its picture: made again when seen (their own time has not changed).
+        _thumbnails.ForgetAround(book.Path);
+        await OpenAsync(book.Location, revealInTree: false, pageName: shown, keepSearch: true);
     }
 
     /// <summary>The pages of the open book can be deleted: a folder, or a ZIP archive that can be written to.</summary>
@@ -1184,7 +1199,6 @@ public partial class MainWindow
         if (_cache is not { } cache || pages.Count == 0) return;
         var book = cache.Book;
         if (!CanDeletePages(book)) return;
-        var location = book.Location;
         var doomed = pages.Select(p => p.Index).ToHashSet();
         if (doomed.Count >= book.Pages.Count)
         {
@@ -1217,19 +1231,16 @@ public partial class MainWindow
                 return;
             }
             label = gone == 1 && pages.Count == 1 ? pages[0].Name : $"{gone} ページ";
+            await ReopenBookAsync(book, shown);
         }
         else
         {
             var message = $"{label} を書庫から削除します。\n\n書庫を作り直し、元の書庫はごみ箱に移します（ごみ箱から元に戻せます）。";
             if (MessageBox.Show(this, message, "ページの削除", MessageBoxButton.OKCancel, MessageBoxImage.Warning) != MessageBoxResult.OK) return;
             var names = pages.Select(p => p.Entry.Name).ToList();
-            StatusText.Text = "書庫を作り直しています: " + Path.GetFileName(book.Path);
-            error = await RewriteArchiveAsync(cache, (path, temporary) => ZipPages.WriteWithout(path, names, temporary));
+            error = RewriteArchive(cache, shown, (path, temporary, progress) => ZipPages.WriteWithout(path, names, temporary, progress));
             if (error is not null) error = "削除できませんでした: " + error;
         }
-        // The folders above the book may show its picture: made again when seen.
-        _thumbnails.ForgetAround(book.Path);
-        await OpenAsync(location, revealInTree: false, pageName: shown);
         StatusText.Text = error ?? $"{label} を削除しました";
     }
 
@@ -1258,7 +1269,6 @@ public partial class MainWindow
         {
             return;
         }
-        var location = book.Location;
         var newEntryName = page.Entry.Folder.Length == 0 ? name : page.Entry.Folder + "\\" + name;
         // The page shown stays shown, under its new name; one that is no longer a page gives way to the next.
         var from = Math.Min(_spread.First, book.Pages.Count - 1);
@@ -1291,36 +1301,45 @@ public partial class MainWindow
                 StatusText.Text = "名前を変えませんでした";
                 return;
             }
+            await ReopenBookAsync(book, shown);
         }
         else
         {
-            StatusText.Text = "書庫を作り直しています: " + Path.GetFileName(book.Path);
-            error = await RewriteArchiveAsync(cache, (path, temporary) => ZipPages.WriteRenamed(path, page.Entry.Name, name, temporary));
+            error = RewriteArchive(cache, shown, (path, temporary, progress) => ZipPages.WriteRenamed(path, page.Entry.Name, name, temporary, progress));
             if (error is not null) error = "名前を変えられませんでした: " + error;
         }
-        // The folders above the book may show its picture: made again when seen.
-        _thumbnails.ForgetAround(book.Path);
-        await OpenAsync(location, revealInTree: false, pageName: shown);
         StatusText.Text = error ?? $"{page.Name} を {name} にしました";
     }
 
     /// <summary>
     /// Writes the open ZIP archive again: <paramref name="write"/> writes the new archive (from the archive's path to
     /// a temporary file beside it), which then takes the archive's place, and the old archive goes to the recycle
-    /// bin. The book is closed first; the caller opens it again. Returns what went wrong, or null.
+    /// bin. The book is closed first, and opened again after, at the page <paramref name="shown"/>. A window tells how
+    /// far it is. Returns what went wrong, or null.
     /// </summary>
-    private async Task<string?> RewriteArchiveAsync(PageCache cache, Action<string, string> write)
+    private string? RewriteArchive(PageCache cache, string? shown, Action<string, string, Action<double>> write)
+    {
+        string? error = null;
+        BusyDialog.Run(this, Path.GetFileName(cache.Book.Path), "書庫を作り直しています…", async busy =>
+        {
+            error = await RewriteArchiveAsync(cache, busy, write);
+            await ReopenBookAsync(cache.Book, shown, busy);
+        });
+        return error;
+    }
+
+    private async Task<string?> RewriteArchiveAsync(PageCache cache, BusyDialog busy, Action<string, string, Action<double>> write)
     {
         var path = cache.Book.Path;
         var temporary = Path.Combine(Path.GetDirectoryName(path)!, $".{Path.GetFileName(path)}.{Guid.NewGuid():N}.tmp");
         string? error = null;
-        // The archive is closed while it is written, and opened again after.
         if (_cache == cache) _cache = null;
         await cache.CloseAsync();
         try
         {
-            await Task.Run(() => write(path, temporary));
-            await ShellFileOperation.DeleteAsync(OwnerHandle, [path], recycle: true, confirm: false);  // asked for by the caller
+            await Task.Run(() => write(path, temporary, busy.Report));
+            busy.Step("元の書庫と入れ替えています…");
+            await ShellFileOperation.DeleteAsync(busy.Handle, [path], recycle: true, confirm: false);  // asked for by the caller
             if (await Task.Run(() => File.Exists(path))) throw new IOException("元の書庫をごみ箱に移せませんでした。");
             await Task.Run(() => File.Move(temporary, path));
         }
@@ -1351,6 +1370,54 @@ public partial class MainWindow
     {
         item.IsEnabled = enabled;
         return item;
+    }
+
+    /// <summary>
+    /// Opens a file Leaflet cannot show as Explorer does: with the app Windows has for its type,
+    /// or, when there is none, with Windows' dialog to choose one.
+    /// </summary>
+    private async Task OpenWithDefaultAppAsync(string path)
+    {
+        const int noAssociation = 1155, cancelled = 1223;
+        StatusText.Text = "標準のアプリで開いています: " + Path.GetFileName(path);
+        try
+        {
+            // Not on the UI thread: a network drive or the app's start can take a while.
+            await Task.Run(() =>
+            {
+                using var _ = System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(path)
+                {
+                    UseShellExecute = true,
+                    WorkingDirectory = Path.GetDirectoryName(path) ?? "",
+                });
+            });
+        }
+        catch (System.ComponentModel.Win32Exception ex) when (ex.NativeErrorCode == noAssociation)
+        {
+            OpenWithChosenApp(path);
+        }
+        catch (System.ComponentModel.Win32Exception ex) when (ex.NativeErrorCode == cancelled)
+        {
+            StatusText.Text = "";
+        }
+        catch (Exception ex)
+        {
+            StatusText.Text = "開けませんでした: " + ex.Message;
+        }
+    }
+
+    /// <summary>Asks with Windows' dialog which app to open a file with, and opens it.</summary>
+    private void OpenWithChosenApp(string path)
+    {
+        StatusText.Text = "";
+        try
+        {
+            OpenWithDialog.Show(OwnerHandle, path);
+        }
+        catch (Exception ex)
+        {
+            StatusText.Text = "開けませんでした: " + ex.Message;
+        }
     }
 
     private void ShowInExplorer(string path, bool select)

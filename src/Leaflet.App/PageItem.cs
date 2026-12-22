@@ -15,6 +15,9 @@ public sealed class PageItem(int index, PageEntry entry) : INotifyPropertyChange
 
     public string Name { get; } = entry.FileName;
 
+    /// <summary>The name in the file list's name column (the same column shows thumbnails' <c>ShownName</c>).</summary>
+    public string ShownName => Name;
+
     public PageEntry Entry { get; } = entry;
 
     public string SizeText { get; } = $"{(entry.Size + 1023) / 1024:N0} KB";

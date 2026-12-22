@@ -61,10 +61,10 @@ public partial class MainWindow : Window
     /// %LOCALAPPDATA%\Leaflet\settings.json. The LEAFLET_SETTINGS environment variable points elsewhere,
     /// so that a development build can be tried without touching the settings of the installed app.
     /// </summary>
-    private static readonly string SettingsPath =
-        Environment.GetEnvironmentVariable("LEAFLET_SETTINGS") is { Length: > 0 } custom
-            ? custom
-            : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Leaflet", "settings.json");
+    private static readonly string SettingsPath = AppLog.SettingsPath;
+
+    /// <summary>Why the window is closing, for the log (<see cref="AppLog"/>); null until a reason is known.</summary>
+    private string? _closeReason;
 
     private readonly AppSettings _settings;
     private readonly string? _settingsError;
@@ -110,6 +110,12 @@ public partial class MainWindow : Window
     /// <summary>Set while a book found by the search is being opened, so that the search is kept.</summary>
     private bool _openingFromSearch;
 
+    /// <summary>
+    /// The book opened from the results (of a search or recommendations). Selected on coming back to them when
+    /// the book read last, reached by turning the pages on from it, is not one of them.
+    /// </summary>
+    private string? _openedFromFound;
+
     /// <summary>At most this many results are shown.</summary>
     private const int SearchLimit = 1000;
 
@@ -142,6 +148,7 @@ public partial class MainWindow : Window
         }
         ApplySettings();
         StartReadingServer();
+        Closing += (_, _) => AppLog.Write("ウィンドウを閉じます: " + (_closeReason ?? "理由不明"));
         Closing += (_, _) => SaveSettings();
         Closing += (_, _) => FinishReading();
         Loaded += OnLoaded;
@@ -161,12 +168,21 @@ public partial class MainWindow : Window
     }
 
     private const int WM_DEVICECHANGE = 0x0219;
+    private const int WM_CLOSE = 0x0010;
+    private const int WM_QUERYENDSESSION = 0x0011;
+    private const int WM_SYSCOMMAND = 0x0112;
+    private const int SC_CLOSE = 0xF060;
 
     private DispatcherTimer? _driveTimer;
 
     /// <summary>A drive or a disc was added or removed: list the drives once the burst of messages settles.</summary>
     private nint WndProc(nint hwnd, int msg, nint wParam, nint lParam, ref bool handled)
     {
+        // The × button, Alt+F4 and the taskbar close through the system menu; a bare WM_CLOSE comes from
+        // another program (or the installer of an update).
+        if (msg == WM_SYSCOMMAND && ((int)wParam & 0xFFF0) == SC_CLOSE) _closeReason ??= "× ボタン、Alt+F4 またはタスクバー";
+        else if (msg == WM_CLOSE) _closeReason ??= "ほかのプログラムから閉じる指示（WM_CLOSE）";
+        else if (msg == WM_QUERYENDSESSION) _closeReason ??= "Windows の終了・サインアウト";
         if (msg == WM_DEVICECHANGE && _tree.Roots.Count > 0)
         {
             if (_driveTimer is null)
@@ -274,6 +290,7 @@ public partial class MainWindow : Window
             return;
         }
         // Settings (and where the book was left) are saved on closing; the installer relaunches the app.
+        _closeReason = "更新をインストールするため";
         Close();
     }
 
@@ -301,6 +318,8 @@ public partial class MainWindow : Window
         _coverSingle = _settings.CoverSingle;
         _layout = _settings.Layout;
         _moveToNextBook = _settings.MoveToNextBook;
+        FolderListing.HideAuthors = _settings.HideAuthorInAuthorFolder;
+        HideAuthorMenu.IsChecked = FolderListing.HideAuthors;
         Viewer.Options = _layout;
         if (Enum.TryParse<BitmapScalingMode>(_settings.Scaling, out var scaling)) Viewer.ScalingMode = scaling;
         SetThumbnailSize(_settings.ThumbnailSize);
@@ -334,6 +353,7 @@ public partial class MainWindow : Window
         _settings.CoverSingle = _coverSingle;
         _settings.Layout = _layout;
         _settings.MoveToNextBook = _moveToNextBook;
+        _settings.HideAuthorInAuthorFolder = FolderListing.HideAuthors;
         _settings.Scaling = Viewer.ScalingMode.ToString();
         _settings.ThumbnailSize = _thumbnailSize;
         if (!_isFullScreen)
@@ -447,7 +467,7 @@ public partial class MainWindow : Window
         var version = ++_thumbnailVersion;
         _thumbnailFolder = folder;
         _thumbnails.Clear();
-        AddressBox.Text = folder;
+        ShowAddress(folder);
         Title = "Leaflet - " + folder;
         var hadFocus = Viewer.IsKeyboardFocusWithin;
         Viewer.Visibility = Visibility.Collapsed;
@@ -456,7 +476,7 @@ public partial class MainWindow : Window
         return (version, focus || hadFocus);  // the focus was on the image, which is gone
     }
 
-    /// <summary>The subfolders, archives and images of <paramref name="folder"/> as thumbnails.</summary>
+    /// <summary>The subfolders and files of <paramref name="folder"/> as thumbnails.</summary>
     private async Task ListFolderAsync(string folder, string? select, bool focus)
     {
         // Another folder than the series opened from the recommendations: Esc no longer goes back to them.
@@ -483,7 +503,7 @@ public partial class MainWindow : Window
 
         var (lastPage, marked) = ReadingMarks();
         var items = children.Select(c => new ThumbnailItem(c, lastPage(c.FullName), marked(c.FullName))).ToList();
-        FillThumbnails(items, select, focus, version, "フォルダーも書庫も画像もありません");
+        FillThumbnails(items, select, focus, version, "フォルダーは空です");
         PageStatus.Text = $"{items.Count} 個";
     }
 
@@ -509,7 +529,9 @@ public partial class MainWindow : Window
         MarkCut();
         SizeStatus.Text = "";
         StatusText.Text = items.Count == 0 ? none : "";
-        var selected = (select is null ? null : items.FirstOrDefault(i => AppSettings.SameLocation(i.Path, select))) ?? items.FirstOrDefault();
+        ThumbnailItem? Item(string? path) => path is null ? null : items.FirstOrDefault(i => AppSettings.SameLocation(i.Path, path));
+        var selected = Item(select) ?? (IsFoundShown && select is not null ? Item(_openedFromFound) : null) ?? items.FirstOrDefault();
+        _openedFromFound = null;
         Thumbs.SelectedItem = selected;
         Thumbs.UpdateLayout();
         if (selected is not null) Thumbs.ScrollIntoView(selected);
@@ -567,12 +589,18 @@ public partial class MainWindow : Window
 
     private async Task OpenThumbnailAsync(ThumbnailItem item)
     {
+        if (item.IsUnsupported)
+        {
+            await OpenWithDefaultAppAsync(item.Path);
+            return;
+        }
         // An archive found by the search (or recommended) opens with the search kept, so that going back
         // comes back to it. A folder is browsed as usual, which ends the search.
         if (IsSearchShown) _settings.RememberSearch(_search!.Query);  // the words found something worth opening
         if (IsFoundShown && item.IsArchive)
         {
             _openingFromSearch = true;
+            _openedFromFound = item.Path;
             try
             {
                 await OpenAsync(item.Path);
@@ -699,6 +727,7 @@ public partial class MainWindow : Window
         (var version, focus) = BeginThumbnails(search.Root, focus);
         WatchShownFolder(null);
         Title = $"Leaflet - 検索: {search.Query} - {search.Root}";
+        ShowAddressLabel($"検索: {search.Query}");  // the folder searched is in the search bar
         var index = await IndexForAsync(search.Root);
         if (version != _thumbnailVersion) return;
         if (index is null)
@@ -1071,32 +1100,31 @@ public partial class MainWindow : Window
     /// <summary>
     /// Esc: closes the book and goes back to the shelf, the thumbnails of the folder that holds the book,
     /// with the book selected. Enter (or a double-click) on it opens it again where it was left.
+    /// A book opened from the results of a search or the recommendations goes back to them, and so do the books
+    /// reached from it by turning the pages on (wherever they are). Choosing a folder or a book anywhere else
+    /// forgets the results (<see cref="EndSearch"/>), so that they are only kept here in that case.
     /// </summary>
     private async Task BackToShelfAsync()
     {
         if (_cache is null) return;
-        // A folder of images goes back to its own thumbnails, with the image on screen selected.
-        if (_cache.Book is FolderBook folderBook)
-        {
-            var page = _spread.First < folderBook.Pages.Count ? Path.Combine(folderBook.Path, folderBook.Pages[_spread.First].Name) : null;
-            EndSearch();
-            await BrowseFolderAsync(folderBook.Path, select: page, focus: true);
-            return;
-        }
         var book = _cache.Book is ArchiveBook archive ? archive.Path : _cache.Book.Location;
-        // A book opened from the recommendations goes back to them, with the book selected.
-        if (_recommend is { } recommend && recommend.Items.Any(i => AppSettings.SameLocation(i.Path, book)))
+        if (_recommend is { } recommend)
         {
             await ShowKeptRecommendationsAsync(recommend, select: book);
             return;
         }
-        // A book found by a search goes back to that search, with the book selected.
-        if (_search is { } search && FolderIndex.IsSameOrUnder(book, search.Root))
+        if (_search is { } search)
         {
             await BrowseFolderAsync(search.Root, select: book, focus: true, search);
             return;
         }
-        EndSearch();
+        // A folder of images goes back to its own thumbnails, with the image on screen selected.
+        if (_cache.Book is FolderBook folderBook)
+        {
+            var page = _spread.First < folderBook.Pages.Count ? Path.Combine(folderBook.Path, folderBook.Pages[_spread.First].Name) : null;
+            await BrowseFolderAsync(folderBook.Path, select: page, focus: true);
+            return;
+        }
         if (Path.GetDirectoryName(book.TrimEnd('\\')) is { } folder) await BrowseFolderAsync(folder, select: book, focus: true);
         else await BrowseFolderAsync(book, select: null, focus: true);  // a drive root: its own subfolders
     }
@@ -1108,7 +1136,8 @@ public partial class MainWindow : Window
         if (key == Key.Enter && Keyboard.Modifiers == ModifierKeys.None)
         {
             e.Handled = true;
-            if (Thumbs.SelectedItem is ThumbnailItem item) await OpenThumbnailAsync(item);
+            // Held down, Enter opens once.
+            if (!e.IsRepeat && Thumbs.SelectedItem is ThumbnailItem item) await OpenThumbnailAsync(item);
         }
         else if ((key == Key.Back && Keyboard.Modifiers == ModifierKeys.None)
                  || (key == Key.Up && Keyboard.Modifiers == ModifierKeys.Alt))
@@ -1162,12 +1191,29 @@ public partial class MainWindow : Window
         }
     }
 
+    /// <summary>表示 > 作者名フォルダーでは [作者名] を省く: the names change at once, the order on listing again.</summary>
+    private async void HideAuthor_Click(object sender, RoutedEventArgs e)
+    {
+        FolderListing.HideAuthors = HideAuthorMenu.IsChecked;
+        foreach (var root in _tree.Roots) root.NotifyShownText();
+        if (Thumbs.ItemsSource is IEnumerable<ThumbnailItem> items)
+        {
+            foreach (var item in items) item.NotifyShownName();
+        }
+        foreach (var root in _tree.Roots.ToList()) await root.RefreshExpandedAsync();
+        if (!IsRecommendShown && !IsSearchShown && _thumbnailFolder is { } shown && Thumbs.Visibility == Visibility.Visible)
+        {
+            await ShowThumbnailsAsync(shown, (Thumbs.SelectedItem as ThumbnailItem)?.Path, Thumbs.IsKeyboardFocusWithin);
+        }
+    }
+
     // ---- Opening ----------------------------------------------------------------------------
 
     /// <summary>Opens a folder, an archive, a folder inside an archive, or the folder of an image file.</summary>
     /// <param name="pageName">Open at this page (a bookmark). Otherwise an image path opens at that image,
     /// and a book opens where it was left.</param>
-    private async Task OpenAsync(string path, bool revealInTree = true, string? pageName = null)
+    /// <param name="keepSearch">Keep the search (or the recommendations) to go back to: the book open is opened again.</param>
+    private async Task OpenAsync(string path, bool revealInTree = true, string? pageName = null, bool keepSearch = false)
     {
         StatusText.Text = "開いています: " + path;
         IBook book;
@@ -1206,7 +1252,7 @@ public partial class MainWindow : Window
         {
             start = _settings.ResumePage(book.Location, names, lastSpreadFirst: Math.Max(1, names.Count - 2)) ?? 0;
         }
-        await ShowBookAsync(book, nav => nav.At(start), revealInTree, keepSearch: _openingFromSearch);
+        await ShowBookAsync(book, nav => nav.At(start), revealInTree, keepSearch: keepSearch || _openingFromSearch);
     }
 
     /// <param name="keepSearch">Keep the search the book was found by (or the book next to it), to go back to it.</param>
@@ -1218,7 +1264,7 @@ public partial class MainWindow : Window
         _cache = new PageCache(book);
         _items = book.Pages.Select((p, i) => new PageItem(i, p)).ToList();
         FileList.ItemsSource = _items;
-        AddressBox.Text = book.Location;
+        ShowAddress(book.Location);
         _spread = default;
         StatusText.Text = "";
 
@@ -1357,7 +1403,7 @@ public partial class MainWindow : Window
         Viewer.Pages = pages;
         // Like Leeyes, the address goes down to the folder inside the archive.
         var folder = _items[spread.First].Entry.Folder;
-        AddressBox.Text = folder.Length == 0 ? _cache!.Book.Path : Path.Combine(_cache!.Book.Path, folder);
+        ShowAddress(folder.Length == 0 ? _cache!.Book.Path : Path.Combine(_cache!.Book.Path, folder));
         FileList.ScrollIntoView(_items[spread.Last]);
         FileList.ScrollIntoView(_items[spread.First]);
         // While the list has the focus, its selection follows the spread on screen.
@@ -1576,7 +1622,11 @@ public partial class MainWindow : Window
             if (key == Key.Escape && IsRecommendShown) await CloseRecommendationsAsync();
             else if (key == Key.Escape && IsSearchShown) await CloseSearchAsync();
             else if (key == Key.Escape && IsRecommendedSeriesShown) await BackToRecommendationsAsync();
-            else if (key == Key.Escape && _cache is null) Close();
+            else if (key == Key.Escape && _cache is null)
+            {
+                _closeReason = "Esc（本を開いていないとき）";
+                Close();
+            }
             else await BackToShelfAsync();
             return;
         }
@@ -1724,12 +1774,19 @@ public partial class MainWindow : Window
         if (FileList.SelectedItem is PageItem item) await GoToPage(item.Index);
     }
 
+    /// <summary>Enter went down in the file list: its release opens the item, unlike that of an Enter that closed a dialog.</summary>
+    private bool _enterDownInList;
+
+    private void FileList_PreviewKeyDown(object sender, KeyEventArgs e) => _enterDownInList = e.Key == Key.Enter;
+
     private async void FileList_KeyUp(object sender, KeyEventArgs e)
     {
+        var entered = e.Key == Key.Enter && _enterDownInList;
+        _enterDownInList = false;
         // While the thumbnails are shown the list holds their items: Enter opens one, Backspace goes up.
         if (FileList.SelectedItem is ThumbnailItem thumbnail)
         {
-            if (e.Key == Key.Enter && Keyboard.Modifiers == ModifierKeys.None) await OpenThumbnailAsync(thumbnail);
+            if (entered && Keyboard.Modifiers == ModifierKeys.None) await OpenThumbnailAsync(thumbnail);
             else if ((e.Key == Key.Back && Keyboard.Modifiers == ModifierKeys.None) || (e.Key == Key.System && e.SystemKey == Key.Up)) await ThumbnailsUpAsync();
             return;
         }
@@ -1799,10 +1856,46 @@ public partial class MainWindow : Window
     private Task GoToPage(int index) =>
         index >= _spread.First && index <= _spread.Last ? Task.CompletedTask : MoveAsync(nav => nav.At(index));
 
+    /// <summary>
+    /// What the address shows in place of a path (おすすめ, a search), in gray; null while it shows a path.
+    /// Enter on it does nothing; typing over it makes it a path again.
+    /// </summary>
+    private string? _addressLabel;
+
+    /// <summary>The address shows <paramref name="path"/>, the folder or book shown.</summary>
+    private void ShowAddress(string path)
+    {
+        _addressLabel = null;
+        AddressBox.Text = path;
+        AddressBox.ClearValue(ForegroundProperty);
+    }
+
+    /// <summary>The address shows <paramref name="label"/>: what is shown is not a folder (おすすめ, a search).</summary>
+    private void ShowAddressLabel(string label)
+    {
+        _addressLabel = label;
+        AddressBox.Text = label;
+        AddressBox.SetResourceReference(ForegroundProperty, SystemColors.GrayTextBrushKey);
+    }
+
+    private void AddressBox_TextChanged(object sender, TextChangedEventArgs e)
+    {
+        if (_addressLabel is null || AddressBox.Text == _addressLabel) return;
+        _addressLabel = null;  // typed over: a path
+        AddressBox.ClearValue(ForegroundProperty);
+    }
+
+    private void AddressBox_GotKeyboardFocus(object sender, KeyboardFocusChangedEventArgs e)
+    {
+        // Typing replaces the label; after the click that gave the focus has placed the caret.
+        if (_addressLabel is not null) Dispatcher.BeginInvoke(AddressBox.SelectAll, DispatcherPriority.Input);
+    }
+
     private async void AddressBox_KeyDown(object sender, KeyEventArgs e)
     {
         if (e.Key != Key.Enter) return;
         e.Handled = true;
+        if (_addressLabel is not null) return;  // not a path
         await OpenOrBrowseAsync(AddressBox.Text.Trim().Trim('"'), focus: true);
         if (_thumbnailFolder is null) Viewer.Focus();
     }
@@ -1847,7 +1940,11 @@ public partial class MainWindow : Window
 
     private async void Open_Click(object sender, RoutedEventArgs e) => await ShowOpenDialog();
 
-    private void Exit_Click(object sender, RoutedEventArgs e) => Close();
+    private void Exit_Click(object sender, RoutedEventArgs e)
+    {
+        _closeReason = "メニューの終了";
+        Close();
+    }
 
     private async void CloseBook_Click(object sender, RoutedEventArgs e) => await BackToShelfAsync();
 
@@ -1866,7 +1963,7 @@ public partial class MainWindow : Window
         _spread = default;
         Viewer.Pages = [];
         Title = "Leaflet";
-        AddressBox.Text = location;
+        ShowAddress(location);
         SizeStatus.Text = "";
         PageStatus.Text = "";
         StatusText.Text = "";

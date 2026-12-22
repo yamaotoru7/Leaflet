@@ -17,4 +17,7 @@ public static class FileTypes
     public static bool IsImage(string name) => ImageExtensions.Contains(Path.GetExtension(name));
 
     public static bool IsArchive(string name) => ArchiveExtensions.Contains(Path.GetExtension(name));
+
+    /// <summary>An image or an archive: a file Leaflet can show.</summary>
+    public static bool CanOpen(string name) => IsImage(name) || IsArchive(name);
 }

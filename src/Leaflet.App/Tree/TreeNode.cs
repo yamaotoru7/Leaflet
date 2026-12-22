@@ -51,6 +51,21 @@ public sealed class TreeNode : INotifyPropertyChanged, Files.IFileItem
 
     public string Name { get; }
 
+    /// <summary>The name without "[作者名]" when the node is in an author's folder (<see cref="AuthorPrefix"/>).</summary>
+    public string AuthorlessName { get; init; } = "";
+
+    public string ShownText => FolderListing.HideAuthors && AuthorlessName.Length > 0 ? AuthorlessName : Name;
+
+    /// <summary>The setting that hides authors was changed: this node and those under it show their names again.</summary>
+    internal void NotifyShownText()
+    {
+        OnPropertyChanged(nameof(ShownText));
+        foreach (var child in Children)
+        {
+            if (!ReferenceEquals(child, Placeholder)) child.NotifyShownText();
+        }
+    }
+
     /// <summary>The location this node opens: a folder, an archive, or a folder inside an archive.</summary>
     public string Path { get; }
 
@@ -274,11 +289,11 @@ public sealed class TreeNode : INotifyPropertyChanged, Files.IFileItem
 
     private List<TreeNode> ListFolder()
     {
-        // Folders first, then archives, each in natural order.
+        // Folders first, then archives, each in natural order of the names shown.
         return FolderListing.Children(Path)
             .Select(i => i is DirectoryInfo
-                ? new TreeNode(i.Name, i.FullName, NodeKind.Folder, this, ShellInfo.TypeIcon(folder: true))
-                : new TreeNode(i.Name, i.FullName, NodeKind.Archive, this, ShellInfo.TypeIcon(folder: false, i.Extension)))
+                ? new TreeNode(i.Name, i.FullName, NodeKind.Folder, this, ShellInfo.TypeIcon(folder: true)) { AuthorlessName = FolderListing.AuthorlessName(i.FullName) }
+                : new TreeNode(i.Name, i.FullName, NodeKind.Archive, this, ShellInfo.TypeIcon(folder: false, i.Extension)) { AuthorlessName = FolderListing.AuthorlessName(i.FullName) })
             .ToList();
     }
 

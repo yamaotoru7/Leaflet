@@ -47,6 +47,9 @@
                 <MenuItem x:Name="ThumbnailSizeMenu" Header="サムネイルの大きさ(_S)" SubmenuOpened="ThumbnailSizeMenu_SubmenuOpened">
                     <MenuItem Header="(読み込み中)" />
                 </MenuItem>
+                <MenuItem x:Name="HideAuthorMenu" Header="作者名フォルダーでは [作者名] を省く(_A)" IsCheckable="True"
+                          Click="HideAuthor_Click"
+                          ToolTip="作者名のフォルダーの中では、「[作者名] タイトル.zip」を「タイトル.zip」と表示し、その名前で並べます" />
             </MenuItem>
             <MenuItem Header="ヘルプ(_H)">
                 <MenuItem x:Name="CheckUpdateMenu" Header="更新を確認(_U)..." Click="CheckUpdate_Click" />
@@ -65,7 +68,9 @@
             <Button x:Name="RecommendButton" DockPanel.Dock="Right" Content="おすすめ" Margin="4,0,0,0" Padding="10,1"
                     Visibility="Collapsed" Click="Recommend_Click"
                     ToolTip="読書記録サーバーがすすめる書庫（よく読む書庫や、それに似た書庫など）をサムネイルで出します。出ているときに押すと別のおすすめ" />
-            <TextBox x:Name="AddressBox" KeyDown="AddressBox_KeyDown" VerticalContentAlignment="Center" />
+            <!-- A path, or in gray what is shown when it is not a folder (おすすめ, 検索: …). -->
+            <TextBox x:Name="AddressBox" KeyDown="AddressBox_KeyDown" TextChanged="AddressBox_TextChanged"
+                     GotKeyboardFocus="AddressBox_GotKeyboardFocus" VerticalContentAlignment="Center" />
         </DockPanel>
 
         <StatusBar x:Name="StatusPanel" DockPanel.Dock="Bottom">
@@ -121,7 +126,7 @@
                                 <Border x:Name="Row" Background="Transparent" BorderBrush="Transparent" BorderThickness="1" Padding="1,0">
                                     <StackPanel x:Name="Content" Orientation="Horizontal">
                                         <Image Source="{Binding Icon}" Width="16" Height="16" Margin="0,0,4,0" />
-                                        <TextBlock x:Name="NameText" Text="{Binding Name}" />
+                                        <TextBlock x:Name="NameText" Text="{Binding ShownText}" ToolTip="{Binding Name}" />
                                         <TextBox x:Name="RenameBox" Tag="rename" Visibility="Collapsed" MinWidth="120" Padding="0"
                                                  IsVisibleChanged="RenameBox_IsVisibleChanged" LostKeyboardFocus="RenameBox_LostKeyboardFocus" />
                                     </StackPanel>
@@ -145,7 +150,7 @@
                 </DockPanel>
                 <GridSplitter Grid.Row="1" HorizontalAlignment="Stretch" VerticalAlignment="Stretch" ResizeDirection="Rows" />
                 <ListView x:Name="FileList" Grid.Row="2" SelectionMode="Extended"
-                          PreviewMouseLeftButtonUp="FileList_PreviewMouseLeftButtonUp" KeyUp="FileList_KeyUp"
+                          PreviewMouseLeftButtonUp="FileList_PreviewMouseLeftButtonUp" PreviewKeyDown="FileList_PreviewKeyDown" KeyUp="FileList_KeyUp"
                           MouseDoubleClick="FileList_MouseDoubleClick" SelectionChanged="FileList_SelectionChanged"
                           SizeChanged="FileList_SizeChanged" ScrollViewer.ScrollChanged="FileList_ScrollChanged"
                           AllowDrop="True" DragEnter="FileDrop_DragOver" DragOver="FileDrop_DragOver"
@@ -159,6 +164,10 @@
                         <Style TargetType="ListViewItem">
                             <Setter Property="HorizontalContentAlignment" Value="Stretch" />
                             <Style.Triggers>
+                                <!-- Not on a page of a book, which has no such property. -->
+                                <DataTrigger Binding="{Binding IsUnsupported, FallbackValue=False}" Value="True">
+                                    <Setter Property="Foreground" Value="#808080" />
+                                </DataTrigger>
                                 <DataTrigger Binding="{Binding IsShown}" Value="True">
                                     <Setter Property="Foreground" Value="Red" />
                                 </DataTrigger>
@@ -173,7 +182,7 @@
                     </ListView.ItemContainerStyle>
                     <ListView.View>
                         <GridView>
-                            <GridViewColumn x:Name="NameColumn" Header="名前" Width="160" DisplayMemberBinding="{Binding Name}" />
+                            <GridViewColumn x:Name="NameColumn" Header="名前" Width="160" DisplayMemberBinding="{Binding ShownName}" />
                             <GridViewColumn Header="サイズ" Width="80">
                                 <GridViewColumn.CellTemplate>
                                     <DataTemplate>
@@ -245,7 +254,7 @@
                 </controls:SpreadView.ContextMenu>
             </controls:SpreadView>
 
-            <!-- The subfolders and archives of a folder without images, in place of the image. -->
+            <!-- The subfolders and files of a folder, in place of the image. -->
             <ListBox x:Name="Thumbs" Grid.Row="1" Visibility="Collapsed"
                      Background="Black" BorderThickness="0" Padding="4" SelectionMode="Extended"
                      ScrollViewer.HorizontalScrollBarVisibility="Disabled"
@@ -323,8 +332,13 @@
                                 <!-- Covers stand on the bottom line, like books on a shelf. -->
                                 <Image Source="{Binding Image}" Stretch="Uniform" VerticalAlignment="Bottom"
                                        RenderOptions.BitmapScalingMode="HighQuality" />
-                                <Image Source="{Binding KindIcon}" Width="32" Height="32"
+                                <Image Source="{Binding LargeIcon}" Width="32" Height="32"
                                        Visibility="{Binding ShowsIcon, Converter={StaticResource Visible}}" />
+                                <!-- A file Leaflet cannot open: its extension under the icon. -->
+                                <TextBlock Text="{Binding UnsupportedLabel}" Foreground="#999999" FontSize="14"
+                                           HorizontalAlignment="Center" VerticalAlignment="Center" Margin="4,60,4,0"
+                                           TextTrimming="CharacterEllipsis"
+                                           Visibility="{Binding IsUnsupported, Converter={StaticResource Visible}}" />
                                 <Image Source="{Binding KindIcon}" Width="16" Height="16" Margin="3,3,3,8"
                                        HorizontalAlignment="Left" VerticalAlignment="Bottom" />
                                 <!-- How far the book was read: blue while reading, green when finished. -->
@@ -351,7 +365,7 @@
                                 </TextBlock>
                             </Grid>
                             <Grid Margin="0,4,0,0" Height="32">
-                                <TextBlock Text="{Binding Name}" Foreground="#DDDDDD"
+                                <TextBlock Text="{Binding ShownName}" Foreground="#DDDDDD"
                                            TextAlignment="Center" TextWrapping="Wrap" TextTrimming="CharacterEllipsis"
                                            ToolTip="{Binding ToolTipText}"
                                            Visibility="{Binding IsRenaming, Converter={StaticResource Hidden}}" />

@@ -72,15 +72,19 @@ public sealed class CoverFinderTests : IDisposable
     }
 
     [Fact]
-    public void TheThumbnailListShowsTheTitleThenFoldersThenArchivesAndImagesInNaturalOrder()
+    public void TheThumbnailListShowsTheTitleThenFoldersThenFilesInNaturalOrder()
     {
         Image(@"f\b10.jpg");
         Image(@"f\b2.jpg");
         Image(@"f\_title.jpg");
         Zip(@"f\a.zip", "1.jpg");
         Directory.CreateDirectory(Combine(@"f\z"));
-        File.WriteAllText(Combine(@"f\readme.txt"), "");
-        Assert.Equal(["_title.jpg", "z", "a.zip", "b2.jpg", "b10.jpg"], FolderListing.Entries(Combine("f")).Select(e => e.Name));
+        File.WriteAllText(Combine(@"f\b3.txt"), "");  // cannot be opened, but is listed
+        File.WriteAllText(Combine(@"f\desktop.ini"), "");
+        File.SetAttributes(Combine(@"f\desktop.ini"), FileAttributes.Hidden);
+        Assert.Equal(["_title.jpg", "z", "a.zip", "b2.jpg", "b3.txt", "b10.jpg"], FolderListing.Entries(Combine("f")).Select(e => e.Name));
+        // The tree and the walk to the next book hold only what can be opened.
+        Assert.Equal(["z", "a.zip"], FolderListing.Children(Combine("f")).Select(e => e.Name));
     }
 
     [Fact]

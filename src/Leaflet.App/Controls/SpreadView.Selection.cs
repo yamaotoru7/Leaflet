@@ -1,6 +1,7 @@
 using System.Windows;
 using System.Windows.Input;
 using System.Windows.Media;
+using System.Windows.Media.Imaging;
 using Leaflet.Core.Viewing;
 
 namespace Leaflet.App.Controls;
@@ -11,6 +12,9 @@ namespace Leaflet.App.Controls;
 // the edges). Shift keeps the corners to the shape of the thumbnails (3:4). A click without a drag, another
 // page or another layout ends it. The selection may cross both pages of a spread. It is kept relative to the
 // pages on screen, so it stays on the same part of the pages when the window is resized.
+//
+// The edges snap to where the colours change nearby (EdgeSnap: a panel's border, the end of a margin); not while
+// Ctrl is down.
 //
 // While there is a selection, the wheel zooms in and out around the mouse (instead of turning pages), to set
 // the selection finely; the selection is zoomed with the pages, and dragging with the middle button moves the
@@ -31,6 +35,9 @@ public sealed partial class SpreadView
 
     /// <summary>A drag shorter than this (in DIPs) is a click: it ends the selection.</summary>
     private const double ClickDistance = 4;
+
+    /// <summary>How far (in DIPs) an edge snaps to a change of colour.</summary>
+    private const double SnapDistance = 8;
 
     private IReadOnlyList<PagePlacement> _placements = [];
     private DpiScale _dpi = new(1, 1);
@@ -124,7 +131,14 @@ public sealed partial class SpreadView
             Cursor = CursorFor(_placements.Count == 0 ? Edges.Outside : HitTest(point));
             return;
         }
+        DragTo(point);
+    }
+
+    /// <summary>The selection as the drag makes it with the mouse at the point and the keys (Shift, Ctrl) down now.</summary>
+    private void DragTo(Point point)
+    {
         var bounds = PagesBounds;
+        var snap = Keyboard.Modifiers.HasFlag(ModifierKeys.Control) ? null : Snapping();
         var shape = Keyboard.Modifiers.HasFlag(ModifierKeys.Shift) ? SpreadCrop.TitleRatio : (double?)null;
         var start = _drag.StartRect;
         ViewRect rect;
@@ -132,10 +146,12 @@ public sealed partial class SpreadView
         {
             case DragKind.Create:
                 if (_selection is null && Distance(point, _drag.StartPoint) < ClickDistance * _dpi.DpiScaleX) return;
-                rect = SpreadCrop.FromCorners(_drag.StartPoint.X, _drag.StartPoint.Y, point.X, point.Y, bounds, shape);
+                rect = snap?.FromCorners(_drag.StartPoint.X, _drag.StartPoint.Y, point.X, point.Y, snapAnchor: true, shape)
+                    ?? SpreadCrop.FromCorners(_drag.StartPoint.X, _drag.StartPoint.Y, point.X, point.Y, bounds, shape);
                 break;
             case DragKind.Move:
                 rect = SpreadCrop.Move(start, point.X - _drag.StartPoint.X, point.Y - _drag.StartPoint.Y, bounds);
+                if (snap is not null) rect = snap.Move(rect);
                 break;
             default:
                 var edges = _drag.Edges;
@@ -145,12 +161,18 @@ public sealed partial class SpreadView
                     // The opposite corner stays.
                     var anchorX = edges.HasFlag(Edges.Left) ? start.Right : start.X;
                     var anchorY = edges.HasFlag(Edges.Top) ? start.Bottom : start.Y;
-                    rect = SpreadCrop.FromCorners(anchorX, anchorY, point.X, point.Y, bounds, shape);
+                    rect = snap?.FromCorners(anchorX, anchorY, point.X, point.Y, snapAnchor: false, shape)
+                        ?? SpreadCrop.FromCorners(anchorX, anchorY, point.X, point.Y, bounds, shape);
                 }
                 else
                 {
                     var x = Math.Clamp(point.X, bounds.X, bounds.Right);
                     var y = Math.Clamp(point.Y, bounds.Y, bounds.Bottom);
+                    if (snap is not null)
+                    {
+                        if ((edges & (Edges.Left | Edges.Right)) != 0) x = snap.EdgeX(x, edges.HasFlag(Edges.Left) ? start.Right : start.X, start.Y, start.Bottom);
+                        else y = snap.EdgeY(y, edges.HasFlag(Edges.Top) ? start.Bottom : start.Y, start.X, start.Right);
+                    }
                     var left = edges.HasFlag(Edges.Left) ? x : start.X;
                     var right = edges.HasFlag(Edges.Right) ? x : start.Right;
                     var top = edges.HasFlag(Edges.Top) ? y : start.Y;
@@ -160,6 +182,50 @@ public sealed partial class SpreadView
                 break;
         }
         SetSelectionOnScreen(rect);
+    }
+
+    /// <summary>Snapping on the pages as they are shown now.</summary>
+    private EdgeSnap Snapping() => new(
+        _placements, [.. _pages.Select(p => (p.PixelWidth, p.PixelHeight))], ReadPixels, SnapDistance * _dpi.DpiScaleX);
+
+    /// <summary>A part of a page as Pbgra32 (what is see-through is dark, like the view's background), or null.</summary>
+    private byte[]? ReadPixels(int slot, PixelRect part)
+    {
+        if (_pages[slot].Bitmap is not { } bitmap) return null;
+        try
+        {
+            // Only the part is copied and converted: a whole page can be 100 MB.
+            BitmapSource source = new CroppedBitmap(bitmap, new Int32Rect(part.X, part.Y, part.Width, part.Height));
+            if (source.Format != PixelFormats.Pbgra32) source = new FormatConvertedBitmap(source, PixelFormats.Pbgra32, null, 0);
+            var pixels = new byte[part.Width * part.Height * 4];
+            source.CopyPixels(pixels, part.Width * 4, 0);
+            return pixels;
+        }
+        catch (Exception)
+        {
+            // Without its pixels the page only has nothing to snap to.
+            return null;
+        }
+    }
+
+    protected override void OnKeyDown(KeyEventArgs e)
+    {
+        base.OnKeyDown(e);
+        if (!e.IsRepeat) ModifierChanged(e.Key);
+    }
+
+    protected override void OnKeyUp(KeyEventArgs e)
+    {
+        base.OnKeyUp(e);
+        ModifierChanged(e.Key);
+    }
+
+    /// <summary>Ctrl or Shift pressed or released during a drag counts at once, not when the mouse moves next.</summary>
+    private void ModifierChanged(Key key)
+    {
+        if (key is not (Key.LeftCtrl or Key.RightCtrl or Key.LeftShift or Key.RightShift)) return;
+        if (_drag.Kind is DragKind.None or DragKind.Pan || !IsMouseCaptured) return;
+        DragTo(ToScreenPixels(Mouse.GetPosition(this)));
     }
 
     protected override void OnMouseDown(MouseButtonEventArgs e)

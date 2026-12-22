@@ -8,7 +8,7 @@ using Leaflet.Core.Search;
 
 namespace Leaflet.App.Thumbnails;
 
-/// <summary>One folder, archive or image in the thumbnail list (and in the file list while the thumbnails are shown).</summary>
+/// <summary>One folder or file in the thumbnail list (and in the file list while the thumbnails are shown).</summary>
 public sealed class ThumbnailItem : INotifyPropertyChanged, Files.IFileItem
 {
     private bool _isRenaming;
@@ -17,6 +17,7 @@ public sealed class ThumbnailItem : INotifyPropertyChanged, Files.IFileItem
     private ImageSource? _image;
     private bool _isLoaded;
     private int? _pageCount;
+    private readonly string _authorlessName;
 
     /// <param name="lastPage">The first page of the spread the book was left at, if it was read.</param>
     /// <param name="hasBookmark">The book has a bookmark.</param>
@@ -36,17 +37,27 @@ public sealed class ThumbnailItem : INotifyPropertyChanged, Files.IFileItem
     {
         Path = path;
         Name = System.IO.Path.GetFileName(path);
+        _authorlessName = FolderListing.AuthorlessName(path);
         IsFolderItem = isFolder;
         IsImage = !isFolder && FileTypes.IsImage(path);
-        IsArchive = !isFolder && !IsImage;
+        IsArchive = !isFolder && FileTypes.IsArchive(path);
         LastPage = lastPage;
         HasBookmark = hasBookmark;
         var extension = System.IO.Path.GetExtension(path);
         KindIcon = isFolder ? ShellInfo.TypeIcon(folder: true) : ShellInfo.TypeIcon(folder: false, extension);
+        LargeIcon = KindIcon;
+        if (IsUnsupported)
+        {
+            // Nothing to load: the icon of its type and the extension stand for it from the start.
+            LargeIcon = ShellInfo.TypeIcon(folder: false, extension, large: true);
+            UnsupportedLabel = extension.Length > 1 ? extension[1..].ToUpperInvariant() : "ファイル";
+            State = ThumbnailState.Done;
+            _isLoaded = true;
+        }
         // A changed archive (or a folder whose contents changed) gets a new picture.
         Key = $"{Path}|{lastWriteUtc.Ticks}|{length}";
         SizeText = length is { } bytes ? $"{(bytes + 1023) / 1024:N0} KB" : "";
-        TypeText = !isFolder ? extension.TrimStart('.').ToUpperInvariant() + " ファイル" : "ファイル フォルダー";
+        TypeText = !isFolder ? (extension.TrimStart('.').ToUpperInvariant() + " ファイル").TrimStart() : "ファイル フォルダー";
         DateText = lastWriteUtc.ToLocalTime().ToString("yyyy/MM/dd HH:mm");
     }
 
@@ -56,10 +67,22 @@ public sealed class ThumbnailItem : INotifyPropertyChanged, Files.IFileItem
 
     public string Name { get; }
 
+    /// <summary>The name shown: in an author's folder, without "[作者名]" (<see cref="AuthorPrefix"/>).</summary>
+    public string ShownName => FolderListing.HideAuthors ? _authorlessName : Name;
+
+    /// <summary>The setting that hides authors was changed.</summary>
+    internal void NotifyShownName() => OnPropertyChanged(nameof(ShownName));
+
     public bool IsArchive { get; }
 
     /// <summary>An image file of the folder shown: opens the folder as a book at this image.</summary>
     public bool IsImage { get; }
+
+    /// <summary>A file Leaflet cannot open, listed only to show that it is there.</summary>
+    public bool IsUnsupported => !IsFolderItem && !IsArchive && !IsImage;
+
+    /// <summary>For an unsupported file: its extension, shown under the icon in place of a picture; otherwise null.</summary>
+    public string? UnsupportedLabel { get; }
 
     /// <summary>Said of the item where it is shown, such as why it is recommended; null for nothing.</summary>
     public string? Note { get; init; }
@@ -67,7 +90,7 @@ public sealed class ThumbnailItem : INotifyPropertyChanged, Files.IFileItem
     /// <summary>For a folder: the item in it to select when it is browsed (the volume recommended from a series), or null.</summary>
     public string? SelectInside { get; init; }
 
-    /// <summary>The name, with the note under it.</summary>
+    /// <summary>The whole name, with the note under it.</summary>
     public string ToolTipText => Note is null ? Name : Name + "\n" + Note;
 
     public bool IsFolderItem { get; }
@@ -105,8 +128,11 @@ public sealed class ThumbnailItem : INotifyPropertyChanged, Files.IFileItem
         }
     }
 
-    /// <summary>The small folder or archive icon at the corner, and the picture when there is none.</summary>
+    /// <summary>The small icon of the item's kind at the corner.</summary>
     public ImageSource? KindIcon { get; }
+
+    /// <summary>Stands in for the picture when there is none.</summary>
+    public ImageSource? LargeIcon { get; }
 
     /// <summary>Identifies the picture in the memory cache.</summary>
     internal string Key { get; }

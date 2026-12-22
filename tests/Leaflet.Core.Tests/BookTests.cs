@@ -185,6 +185,20 @@ public sealed class BookTests : IDisposable
     }
 
     [Fact]
+    public void ZipPagesTellsHowFarTheCopyIs()
+    {
+        var path = Path.Combine(_dir, "progress.zip");
+        WriteZip(path, Encoding.UTF8, "01.jpg", "02.jpg", "03.jpg");
+        var told = new List<double>();
+
+        ZipPages.WriteWithout(path, ["01.jpg"], Path.Combine(_dir, "progress2.zip"), told.Add);
+
+        Assert.Equal(2, told.Count);  // once for each small entry copied
+        Assert.Equal(told.Order(), told);
+        Assert.Equal(1, told[^1]);
+    }
+
+    [Fact]
     public void ZipPagesKeepsATitleWrittenIntoTheArchive()
     {
         var path = Path.Combine(_dir, "titled.zip");

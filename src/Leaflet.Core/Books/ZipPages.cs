@@ -29,8 +29,9 @@ public static class ZipPages
     /// Writes to <paramref name="output"/> a copy of the archive at <paramref name="path"/> without the entries named
     /// (as <see cref="ArchiveBook"/> names its pages: "a\b.jpg"). Returns how many entries were left out.
     /// </summary>
+    /// <param name="progress">Told how far the copy is, from 0 to 1, at each percent.</param>
     /// <exception cref="NotSupportedException">Not a ZIP archive this can write.</exception>
-    public static int WriteWithout(string path, IReadOnlyCollection<string> names, string output)
+    public static int WriteWithout(string path, IReadOnlyCollection<string> names, string output, Action<double>? progress = null)
     {
         var doomed = names.ToHashSet(StringComparer.Ordinal);
         var removed = 0;
@@ -39,7 +40,7 @@ public static class ZipPages
             if (!doomed.Contains(name)) return name;
             removed++;
             return null;
-        });
+        }, progress);
         return removed;
     }
 
@@ -48,9 +49,10 @@ public static class ZipPages
     /// <paramref name="name"/> ("a\b.jpg") called <paramref name="newFileName"/>, in the same folder of the archive.
     /// Returns the entry's new name ("a\c.jpg"). Only the name changes: the data is copied as it is.
     /// </summary>
+    /// <param name="progress">Told how far the copy is, from 0 to 1, at each percent.</param>
     /// <exception cref="NotSupportedException">Not a ZIP archive this can write.</exception>
     /// <exception cref="InvalidOperationException">No such entry, or another entry has the new name.</exception>
-    public static string WriteRenamed(string path, string name, string newFileName, string output)
+    public static string WriteRenamed(string path, string name, string newFileName, string output, Action<double>? progress = null)
     {
         if (newFileName.Length == 0 || newFileName.IndexOfAny(['/', '\\']) >= 0) throw new ArgumentException("名前にフォルダーは入れられません。", nameof(newFileName));
         var folder = name.LastIndexOf('\\') is var i and >= 0 ? name[..(i + 1)] : "";
@@ -68,7 +70,7 @@ public static class ZipPages
                 throw new InvalidOperationException($"書庫に同じ名前のファイルがあります: {newFileName}");
             }
             return entry;
-        });
+        }, progress);
         if (!found) throw new InvalidOperationException($"書庫に {name} がありません。");
         return newName;
     }
@@ -78,7 +80,7 @@ public static class ZipPages
     /// as <see cref="ArchiveBook"/> gives it) what it is called now: the same name to keep it as it is, another
     /// name to rename it, null to leave it out. If it throws, the output is deleted.
     /// </summary>
-    private static void Rewrite(string path, string output, Func<string, string?> change)
+    private static void Rewrite(string path, string output, Func<string, string?> change, Action<double>? progress)
     {
         using var source = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
         var length = source.Length;
@@ -156,6 +158,15 @@ public static class ZipPages
             {
                 // The entries in the order they are stored; where each goes now.
                 var moved = new Dictionary<uint, uint>();
+                // The entries are copied in the order they are stored: where the source is read tells how far it is.
+                var percent = -1;
+                void Copied()
+                {
+                    var now = (int)(source.Position * 100 / Math.Max(directoryOffset, 1));
+                    if (now == percent) return;
+                    percent = now;
+                    progress?.Invoke(now / 100.0);
+                }
                 foreach (var entry in kept.OrderBy(e => e.Offset))
                 {
                     if (moved.ContainsKey(entry.Offset)) continue;
@@ -188,12 +199,12 @@ public static class ZipPages
                         target.Write(renamed.Name);
                         target.Write(extra);
                         source.Position = entry.Offset + LocalHeaderSize + localNameLength + localExtraLength;
-                        CopyBytes(source, target, dataLength);
+                        CopyBytes(source, target, dataLength, Copied);
                     }
                     else
                     {
                         source.Position = entry.Offset;
-                        CopyBytes(source, target, LocalHeaderSize + localNameLength + localExtraLength + dataLength);
+                        CopyBytes(source, target, LocalHeaderSize + localNameLength + localExtraLength + dataLength, Copied);
                     }
                     if (target.Position >= uint.MaxValue) throw new NotSupportedException("書庫が大きすぎて書けません。");
                 }
@@ -289,7 +300,7 @@ public static class ZipPages
         return buffer;
     }
 
-    private static void CopyBytes(Stream from, Stream to, long count)
+    private static void CopyBytes(Stream from, Stream to, long count, Action copied)
     {
         var buffer = new byte[81920];
         while (count > 0)
@@ -298,6 +309,7 @@ public static class ZipPages
             if (read == 0) throw new EndOfStreamException();
             to.Write(buffer, 0, read);
             count -= read;
+            copied();
         }
     }
 }

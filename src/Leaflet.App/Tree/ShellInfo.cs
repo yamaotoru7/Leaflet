@@ -32,26 +32,27 @@ internal static partial class ShellInfo
     public static ImageSource? IconOf(string path) => Icon(path, 0, 0);
 
     /// <summary>The icon for a kind of item without touching the disk: a folder, or a file type by extension.</summary>
-    public static ImageSource? TypeIcon(bool folder, string extension = "")
+    /// <param name="large">32 pixels instead of 16.</param>
+    public static ImageSource? TypeIcon(bool folder, string extension = "", bool large = false)
     {
-        var key = folder ? "<folder>" : extension;
+        var key = (large ? "<large>" : "") + (folder ? "<folder>" : extension);
         lock (TypeIcons)
         {
             if (!TypeIcons.TryGetValue(key, out var icon))
             {
                 icon = folder
-                    ? Icon("folder", FILE_ATTRIBUTE_DIRECTORY, SHGFI_USEFILEATTRIBUTES)
-                    : Icon("file" + extension, FILE_ATTRIBUTE_NORMAL, SHGFI_USEFILEATTRIBUTES);
+                    ? Icon("folder", FILE_ATTRIBUTE_DIRECTORY, SHGFI_USEFILEATTRIBUTES, large)
+                    : Icon("file" + extension, FILE_ATTRIBUTE_NORMAL, SHGFI_USEFILEATTRIBUTES, large);
                 TypeIcons[key] = icon;
             }
             return icon;
         }
     }
 
-    private static ImageSource? Icon(string path, uint attributes, uint flags)
+    private static ImageSource? Icon(string path, uint attributes, uint flags, bool large = false)
     {
         var info = new SHFILEINFO();
-        if (SHGetFileInfo(path, attributes, ref info, (uint)Marshal.SizeOf<SHFILEINFO>(), SHGFI_ICON | SHGFI_SMALLICON | flags) == 0 || info.hIcon == 0)
+        if (SHGetFileInfo(path, attributes, ref info, (uint)Marshal.SizeOf<SHFILEINFO>(), SHGFI_ICON | (large ? 0 : SHGFI_SMALLICON) | flags) == 0 || info.hIcon == 0)
         {
             return null;
         }
